@@ -1,0 +1,5 @@
+# 视频 Worker 第三方依赖锁文件（唯一事实来源）：<名称> <文件名> <SHA256> <URL>
+# CMake 按此声明 FetchContent（URL_HASH 校验）；Dockerfile 用 curl 重试预下载到 GS_DEPS_DIR，弱网下构建可续传。
+hiredis hiredis-v1.2.0.tar.gz 82ad632d31ee05da13b537c124f819eb88e18851d9cb0c30ae0552084811588c https://github.com/redis/hiredis/archive/refs/tags/v1.2.0.tar.gz
+redis_plus_plus redis-plus-plus-1.3.15.tar.gz e9288fda74f1501c62dd9ab7d6a8dc67de51aa4d5b7c71770baa51987a945941 https://github.com/sewenew/redis-plus-plus/archive/refs/tags/1.3.15.tar.gz
+nlohmann_json nlohmann-json-v3.11.3.tar.xz d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz

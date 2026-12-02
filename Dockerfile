@@ -4,7 +4,7 @@
 #   asan    ：ASan + UBSan + LeakSanitizer 调试镜像（含 ffmpeg，本机实测零泄漏）
 #   runtime ：debian:bookworm-slim + ffmpeg + libcurl4 + 非 root 用户（默认目标；2C2G 服务器只拉不编译）
 
-FROM debian:bookworm AS build-base
+FROM debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75 AS build-base
 ARG APT_MIRROR=
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
@@ -53,7 +53,7 @@ ENV ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:strict_string_checks=1 \
 USER 10002:10002
 ENTRYPOINT ["/build-asan/gs-video-worker"]
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 ARG APT_MIRROR=
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \

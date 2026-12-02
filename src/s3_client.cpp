@@ -30,14 +30,6 @@ using UniqueCurl = std::unique_ptr<CURL, CurlDeleter>;
 using UniqueSlist = std::unique_ptr<curl_slist, SlistDeleter>;
 using UniqueFile = std::unique_ptr<std::FILE, FileDeleter>;
 
-std::string extractHostHeader(std::string_view endpoint) {
-  auto pos = endpoint.find("://");
-  std::string_view rest = (pos == std::string_view::npos) ? endpoint : endpoint.substr(pos + 3);
-  auto slash = rest.find('/');
-  if (slash != std::string_view::npos) rest = rest.substr(0, slash);
-  return std::string{rest};
-}
-
 struct DownloadSink {
   std::FILE* fp = nullptr;
   std::int64_t received = 0;
@@ -73,8 +65,7 @@ curl_slist* appendSignedHeaders(const SignedHeaders& signedHdrs) {
 
 }  // namespace
 
-S3Client::S3Client(WorkerConfig cfg)
-    : cfg_{std::move(cfg)}, hostHeader_{extractHostHeader(cfg_.s3Endpoint)} {}
+S3Client::S3Client(WorkerConfig cfg) : cfg_{std::move(cfg)} {}
 
 S3TransferResult S3Client::downloadToFile(std::string_view key,
                                           const std::filesystem::path& dest,
@@ -92,13 +83,12 @@ S3TransferResult S3Client::downloadToFile(std::string_view key,
     return out;
   }
 
-  const std::string canonicalUri = "/" + cfg_.s3Bucket + "/" + std::string{key};
-  const std::string url = cfg_.s3Endpoint + canonicalUri;
+  const auto target = resolveS3ObjectTarget(cfg_.s3Endpoint, cfg_.s3Bucket, key, cfg_.s3ForcePathStyle);
   const std::string amzDate = formatAmzDateNow();
   const auto signedHdrs = signAwsV4(SigV4Request{
       .method = "GET",
-      .host = hostHeader_,
-      .canonicalUri = canonicalUri,
+      .host = target.host,
+      .canonicalUri = target.canonicalUri,
       .region = cfg_.s3Region,
       .accessKey = cfg_.s3AccessKey,
       .secretKey = cfg_.s3SecretKey,
@@ -111,7 +101,7 @@ S3TransferResult S3Client::downloadToFile(std::string_view key,
   DownloadSink sink{.fp = fp.get(), .received = 0, .maxBytes = maxBytes, .overflow = false};
   // 多线程进程必须开启 CURLOPT_NOSIGNAL，禁止 libcurl 使用 SIGALRM 超时中断其他线程（libcurl-thread(3)）
   curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+  curl_easy_setopt(curl.get(), CURLOPT_URL, target.url.c_str());
   curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, hdrs.get());
   curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeFileCallback);
   curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &sink);
@@ -163,13 +153,12 @@ S3TransferResult S3Client::uploadFromFile(std::string_view key,
     return out;
   }
 
-  const std::string canonicalUri = "/" + cfg_.s3Bucket + "/" + std::string{key};
-  const std::string url = cfg_.s3Endpoint + canonicalUri;
+  const auto target = resolveS3ObjectTarget(cfg_.s3Endpoint, cfg_.s3Bucket, key, cfg_.s3ForcePathStyle);
   const std::string amzDate = formatAmzDateNow();
   const auto signedHdrs = signAwsV4(SigV4Request{
       .method = "PUT",
-      .host = hostHeader_,
-      .canonicalUri = canonicalUri,
+      .host = target.host,
+      .canonicalUri = target.canonicalUri,
       .region = cfg_.s3Region,
       .accessKey = cfg_.s3AccessKey,
       .secretKey = cfg_.s3SecretKey,
@@ -180,7 +169,7 @@ S3TransferResult S3Client::uploadFromFile(std::string_view key,
   UniqueSlist hdrs{appendSignedHeaders(signedHdrs)};
 
   curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+  curl_easy_setopt(curl.get(), CURLOPT_URL, target.url.c_str());
   curl_easy_setopt(curl.get(), CURLOPT_UPLOAD, 1L);
   curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, hdrs.get());
   curl_easy_setopt(curl.get(), CURLOPT_READFUNCTION, readFileCallback);
@@ -204,13 +193,12 @@ bool S3Client::deleteObject(std::string_view key) const {
   UniqueCurl curl{curl_easy_init()};
   if (!curl) return false;
 
-  const std::string canonicalUri = "/" + cfg_.s3Bucket + "/" + std::string{key};
-  const std::string url = cfg_.s3Endpoint + canonicalUri;
+  const auto target = resolveS3ObjectTarget(cfg_.s3Endpoint, cfg_.s3Bucket, key, cfg_.s3ForcePathStyle);
   const std::string amzDate = formatAmzDateNow();
   const auto signedHdrs = signAwsV4(SigV4Request{
       .method = "DELETE",
-      .host = hostHeader_,
-      .canonicalUri = canonicalUri,
+      .host = target.host,
+      .canonicalUri = target.canonicalUri,
       .region = cfg_.s3Region,
       .accessKey = cfg_.s3AccessKey,
       .secretKey = cfg_.s3SecretKey,
@@ -221,7 +209,7 @@ bool S3Client::deleteObject(std::string_view key) const {
   UniqueSlist hdrs{appendSignedHeaders(signedHdrs)};
 
   curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+  curl_easy_setopt(curl.get(), CURLOPT_URL, target.url.c_str());
   curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, "DELETE");
   curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, hdrs.get());
   curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 10L);

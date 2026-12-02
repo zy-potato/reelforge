@@ -71,5 +71,54 @@ int main() {
         std::string::npos);
   CHECK(signedHdrs.authorization.find("Signature=") != std::string::npos);
   CHECK(signedHdrs.headers.size() == 3);
+
+  // V1.3-2：Path-Style（RustFS/R2）与 Virtual-Hosted Style（OSS/COS）目标地址与签名解析验证
+  {
+    const auto pathTarget =
+        gs::vid::resolveS3ObjectTarget("http://rustfs:9000/", "gs-media", "staging/videos/a.mp4", true);
+    CHECK(pathTarget.url == "http://rustfs:9000/gs-media/staging/videos/a.mp4");
+    CHECK(pathTarget.host == "rustfs:9000");
+    CHECK(pathTarget.canonicalUri == "/gs-media/staging/videos/a.mp4");
+
+    const auto ossTarget = gs::vid::resolveS3ObjectTarget(
+        "https://oss-cn-hongkong.aliyuncs.com/", "gs-media-prod", "/staging/videos/a.mp4", false);
+    CHECK(ossTarget.url == "https://gs-media-prod.oss-cn-hongkong.aliyuncs.com/staging/videos/a.mp4");
+    CHECK(ossTarget.host == "gs-media-prod.oss-cn-hongkong.aliyuncs.com");
+    CHECK(ossTarget.canonicalUri == "/staging/videos/a.mp4");
+
+    // 若 endpoint 已带桶前缀，不重复拼接
+    const auto preTarget = gs::vid::resolveS3ObjectTarget(
+        "https://gs-media-prod.oss-cn-hongkong.aliyuncs.com", "gs-media-prod", "videos/post/a.mp4", false);
+    CHECK(preTarget.host == "gs-media-prod.oss-cn-hongkong.aliyuncs.com");
+    CHECK(preTarget.canonicalUri == "/videos/post/a.mp4");
+
+    // 显式默认端口 :443 / :80 必须剥离，path-prefix 与特殊字符 key 必须与 SigV4 编码一致
+    const auto portTarget = gs::vid::resolveS3ObjectTarget(
+        "HTTPS://OSS-CN-HONGKONG.ALIYUNCS.COM:443/", "gs-media", "videos/my clip+1.mp4", false);
+    CHECK(portTarget.host == "gs-media.oss-cn-hongkong.aliyuncs.com");
+    CHECK(portTarget.canonicalUri == "/videos/my clip+1.mp4");
+    CHECK(portTarget.url == "https://gs-media.oss-cn-hongkong.aliyuncs.com/videos/my%20clip%2B1.mp4");
+
+    const auto proxyTarget = gs::vid::resolveS3ObjectTarget(
+        "http://proxy.internal:80/s3/", "gs-media", "staging/videos/a b.mp4", true);
+    CHECK(proxyTarget.host == "proxy.internal");
+    CHECK(proxyTarget.canonicalUri == "/s3/gs-media/staging/videos/a b.mp4");
+    CHECK(proxyTarget.url == "http://proxy.internal/s3/gs-media/staging/videos/a%20b.mp4");
+
+    const auto vhSigned = gs::vid::signAwsV4(gs::vid::SigV4Request{
+        .method = "PUT",
+        .host = ossTarget.host,
+        .canonicalUri = ossTarget.canonicalUri,
+        .region = "oss-cn-hongkong",
+        .accessKey = "ak-test",
+        .secretKey = "sk-test",
+        .payloadSha256Hex = "UNSIGNED-PAYLOAD",
+        .amzDate = "20261202T120000Z",
+        .contentType = "video/mp4",
+    });
+    CHECK(vhSigned.authorization.find("Credential=ak-test/20261202/oss-cn-hongkong/s3/aws4_request") !=
+          std::string::npos);
+    CHECK(vhSigned.headers.size() == 4);
+  }
   return 0;
 }

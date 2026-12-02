@@ -15,6 +15,8 @@ struct WorkerConfig {
   std::string s3Region = "us-east-1";
   std::string s3AccessKey = "gravityslice";
   std::string s3SecretKey = "gravityslice123";
+  // V1.3-2：本机 RustFS/R2 用 path-style (true)；阿里云 OSS / 腾讯云 COS 用 virtual-hosted style (false)
+  bool s3ForcePathStyle = true;
   std::string workDir = "/tmp/gs-vid";
   int ffmpegThreads = 1;
   std::int64_t maxBytes = 50LL * 1024 * 1024;

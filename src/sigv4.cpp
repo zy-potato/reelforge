@@ -1,5 +1,6 @@
 #include "sigv4.hpp"
 
+#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <span>
@@ -40,6 +41,59 @@ std::string formatAmzDateNow() {
   char buf[20];
   std::strftime(buf, sizeof(buf), "%Y%m%dT%H%M%SZ", &tm);
   return std::string{buf};
+}
+
+// 解析 S3 对象目标地址：
+// - 规范化 scheme/host（小写并剥离默认端口 http:80 / https:443，确保与 libcurl 实际发出的 Host 头一致）；
+// - forcePathStyle = true：保留 endpoint 路径前缀，canonicalUri = <basePath>/<bucket>/<key>；
+// - forcePathStyle = false（OSS/COS Virtual-Hosted Style）：
+//   Host = <bucket>.<host>（若已带桶前缀则不重复拼接），canonicalUri = /<key>；
+// - target.url 路径段按 encodeUriPath 编码，与 signAwsV4 签名时的 CanonicalURI 字节级一致。
+S3ObjectTarget resolveS3ObjectTarget(std::string_view endpoint,
+                                     std::string_view bucket,
+                                     std::string_view key,
+                                     bool forcePathStyle) {
+  while (!endpoint.empty() && endpoint.back() == '/') endpoint.remove_suffix(1);
+  while (!key.empty() && key.front() == '/') key.remove_prefix(1);
+
+  std::string scheme = "http";
+  std::string_view rest = endpoint;
+  if (const auto pos = endpoint.find("://"); pos != std::string_view::npos) {
+    scheme.assign(endpoint.substr(0, pos));
+    for (char& c : scheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    rest = endpoint.substr(pos + 3);
+  }
+  const auto slash = rest.find('/');
+  const std::string_view rawHost = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+  std::string_view basePath = (slash == std::string_view::npos) ? std::string_view{} : rest.substr(slash);
+  while (!basePath.empty() && basePath.back() == '/') basePath.remove_suffix(1);
+
+  std::string hostPart{rawHost};
+  for (char& c : hostPart) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (scheme == "http" && hostPart.ends_with(":80")) {
+    hostPart.resize(hostPart.size() - 3);
+  } else if (scheme == "https" && hostPart.ends_with(":443")) {
+    hostPart.resize(hostPart.size() - 4);
+  }
+
+  if (forcePathStyle) {
+    const std::string canonicalUri =
+        std::string{basePath} + "/" + std::string{bucket} + "/" + std::string{key};
+    return S3ObjectTarget{
+        .url = scheme + "://" + hostPart + encodeUriPath(canonicalUri),
+        .host = hostPart,
+        .canonicalUri = canonicalUri,
+    };
+  }
+
+  const std::string prefix = std::string{bucket} + ".";
+  const std::string vhHost = hostPart.starts_with(prefix) ? hostPart : (prefix + hostPart);
+  const std::string canonicalUri = "/" + std::string{key};
+  return S3ObjectTarget{
+      .url = scheme + "://" + vhHost + encodeUriPath(canonicalUri),
+      .host = vhHost,
+      .canonicalUri = canonicalUri,
+  };
 }
 
 SignedHeaders signAwsV4(const SigV4Request& req) {

@@ -32,7 +32,6 @@ class S3Client {
 
  private:
   WorkerConfig cfg_;
-  std::string hostHeader_;
 };
 
 }  // namespace gs::vid

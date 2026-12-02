@@ -27,6 +27,18 @@ struct SignedHeaders {
   std::vector<std::pair<std::string, std::string>> headers;
 };
 
+struct S3ObjectTarget {
+  std::string url;
+  std::string host;
+  std::string canonicalUri;
+};
+
+// V1.3-2：统一解析 Path-Style（RustFS/R2）与 Virtual-Hosted Style（阿里云 OSS / 腾讯云 COS）
+[[nodiscard]] S3ObjectTarget resolveS3ObjectTarget(std::string_view endpoint,
+                                                   std::string_view bucket,
+                                                   std::string_view key,
+                                                   bool forcePathStyle);
+
 [[nodiscard]] SignedHeaders signAwsV4(const SigV4Request& req);
 [[nodiscard]] std::string formatAmzDateNow();
 

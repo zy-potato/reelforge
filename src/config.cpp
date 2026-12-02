@@ -29,6 +29,15 @@ std::string stripTrailingSlashes(std::string s) {
   return s;
 }
 
+bool envBool(const char* name, bool fallback) {
+  const char* raw = std::getenv(name);
+  if (!raw || raw[0] == '\0') return fallback;
+  std::string_view v{raw};
+  if (v == "false" || v == "FALSE" || v == "0" || v == "no" || v == "NO") return false;
+  if (v == "true" || v == "TRUE" || v == "1" || v == "yes" || v == "YES") return true;
+  return fallback;
+}
+
 }  // namespace
 
 WorkerConfig loadConfigFromEnv() {
@@ -49,6 +58,7 @@ WorkerConfig loadConfigFromEnv() {
   cfg.s3Region = envStr("GS_VID_S3_REGION", cfg.s3Region);
   cfg.s3AccessKey = envStr("GS_VID_S3_ACCESS_KEY", cfg.s3AccessKey);
   cfg.s3SecretKey = envStr("GS_VID_S3_SECRET_KEY", cfg.s3SecretKey);
+  cfg.s3ForcePathStyle = envBool("GS_VID_S3_FORCE_PATH_STYLE", true);
   cfg.workDir = envStr("GS_VID_WORK_DIR", cfg.workDir);
   cfg.ffmpegThreads = static_cast<int>(envI64("GS_VID_FFMPEG_THREADS", 1, 1, 4));
   cfg.maxBytes = envI64("GS_VID_MAX_BYTES", 50LL * 1024 * 1024, 1024, 200LL * 1024 * 1024);

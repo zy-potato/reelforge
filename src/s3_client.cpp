@@ -106,7 +106,10 @@ S3TransferResult S3Client::downloadToFile(std::string_view key,
   curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeFileCallback);
   curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &sink);
   curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 10L);
-  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 60L);
+  // 60 分钟大视频（最高 1 GiB）传输允许最慢 10 分钟，同时设置低速熔断（<1KB/s 持续 30s 即中止），避免死连接长挂
+  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 600L);
+  curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1024L);
+  curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 30L);
 
   const CURLcode rc = curl_easy_perform(curl.get());
   curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &out.httpStatus);
@@ -176,7 +179,10 @@ S3TransferResult S3Client::uploadFromFile(std::string_view key,
   curl_easy_setopt(curl.get(), CURLOPT_READDATA, fp.get());
   curl_easy_setopt(curl.get(), CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(fileSize));
   curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 10L);
-  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 60L);
+  // 60 分钟大视频（最高 1 GiB）传输允许最慢 10 分钟，同时设置低速熔断（<1KB/s 持续 30s 即中止），避免死连接长挂
+  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 600L);
+  curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1024L);
+  curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 30L);
 
   const CURLcode rc = curl_easy_perform(curl.get());
   curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &out.httpStatus);

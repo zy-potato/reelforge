@@ -3,12 +3,13 @@
 #include <sw/redis++/redis++.h>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -31,7 +32,6 @@ namespace {
 using namespace std::chrono_literals;
 
 constexpr int kMaxJobAttempts = 3;
-constexpr long long kClaimIdleMs = 180'000;
 constexpr std::int64_t kHeartbeatTtlSec = 30;
 constexpr std::int64_t kHeartbeatFreshMs = 30'000;
 constexpr std::size_t kMaxLocalAttemptCache = 1024;
@@ -84,21 +84,19 @@ bool isSafeStagingKey(std::string_view key) noexcept {
   return true;
 }
 
-bool readFileBytes(const std::filesystem::path& p, std::vector<std::byte>& out) {
-  std::ifstream ifs(p, std::ios::binary | std::ios::ate);
-  if (!ifs) return false;
-  const auto sz = ifs.tellg();
-  if (sz <= 0) return false;
-  out.resize(static_cast<std::size_t>(sz));
-  ifs.seekg(0, std::ios::beg);
-  return static_cast<bool>(ifs.read(reinterpret_cast<char*>(out.data()), sz));
-}
-
-bool writeFileBytes(const std::filesystem::path& p, std::span<const std::byte> data) {
-  std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-  if (!ofs) return false;
-  ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-  return ofs.good();
+// 从 stagingKey 提取安全扩展名（仅保留 1..6 位字母数字），辅助 ffmpeg 识别少数无明显魔数的容器（如 MPEG-TS）
+std::string safeExtFromKey(std::string_view key) {
+  const auto dot = key.rfind('.');
+  if (dot == std::string_view::npos || dot + 1 >= key.size()) return "bin";
+  const auto ext = key.substr(dot + 1);
+  if (ext.empty() || ext.size() > 6) return "bin";
+  std::string out;
+  out.reserve(ext.size());
+  for (unsigned char c : ext) {
+    if (!std::isalnum(c)) return "bin";
+    out.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return out;
 }
 
 sw::redis::Redis makeRedisClient(const std::string& url, std::chrono::milliseconds socketTimeout) {
@@ -205,7 +203,7 @@ bool handleJob(sw::redis::Redis& redis,
 
   const std::filesystem::path jobRoot = std::filesystem::path{cfg.workDir} / mediaId;
   TempDir tempDir{jobRoot};
-  const std::filesystem::path rawPath = tempDir.path() / "input.bin";
+  const std::filesystem::path rawPath = tempDir.path() / ("input." + safeExtFromKey(stagingKey));
   const std::filesystem::path outPath = tempDir.path() / "output.mp4";
   const std::filesystem::path posterPath = tempDir.path() / "poster.jpg";
 
@@ -222,89 +220,152 @@ bool handleJob(sw::redis::Redis& redis,
     return true;
   }
 
-  // 2. ffprobe 探测原片：校验存在视频流、分辨率 1..8192 与时长 100ms..maxDurationMs
+  // 2. 单次 ffprobe 探测原片全部音视频轨、编码、像素格式、旋转与时长
   const auto probeArgs = buildFfprobeArgs(rawPath.string());
-  const auto probeRes = runProcess(probeArgs, 20s, stopToken);
+  const auto probeRes = runProcess(probeArgs, 30s, stopToken);
   if (probeRes.cancelled) return false;
   if (probeRes.timedOut || probeRes.exitCode != 0) {
-    failJob("invalid_input", "视频无法识别，换成 MP4 试试");
+    failJob("invalid_input", "视频无法识别或已损坏，换一段试试");
     return true;
   }
   // 原片允许容器无时长（MediaRecorder WebM），真实时长交给转码成品复核
   const auto probeInfo = parseFfprobeJson(probeRes.output, cfg.maxDurationMs, true);
   if (!probeInfo) {
-    failJob("invalid_input", "视频时长或尺寸超出限制（最长 60 秒）");
+    failJob("invalid_input", "视频时长或尺寸超出限制（最长 60 分钟）");
     return true;
   }
 
-  // 3. 参数化 ffmpeg 转码 720p H.264/AAC + faststart + -map_metadata -1 剥离全部元数据
-  const auto transcodeArgs =
-      buildTranscodeArgs(rawPath.string(), outPath.string(), cfg.ffmpegThreads, cfg.maxDurationMs);
-  const auto transRes = runProcess(transcodeArgs, std::chrono::seconds(cfg.timeoutSec), stopToken);
-  if (transRes.cancelled) return false;
-  if (transRes.timedOut || transRes.exitCode != 0) {
-    failJob("invalid_input", "视频处理超时或格式不支持，换一段再试");
-    return true;
+  // 3. 智能两级流水线：
+  //    - 快速通道（Fast Remux）：原片已是浏览器全端兼容的 H.264 8-bit yuv420p (<=1080p) 时，
+  //      零重编码剥离元数据 + faststart，耗时从数十秒/数十分钟降至毫秒~数秒；若封装异常自动回退转码；
+  //    - 通用转码（Transcode）：覆盖 HEVC/HDR/VP9/AV1/AVI/WMV/FLV/3GP/ProRes/4K 等全部系统格式。
+  std::optional<ProbeInfo> outInfo;
+  bool usedFastRemux = false;
+
+  if (canFastRemuxVideo(*probeInfo)) {
+    const auto remuxArgs = buildRemuxArgs(rawPath.string(), outPath.string(), *probeInfo, cfg.maxDurationMs);
+    const int remuxTimeoutSec = std::min(cfg.timeoutSec, 300);
+    const auto remuxRes = runProcess(remuxArgs, std::chrono::seconds(remuxTimeoutSec), stopToken);
+    if (remuxRes.cancelled) return false;
+    if (!remuxRes.timedOut && remuxRes.exitCode == 0) {
+      const auto remuxProbeRes = runProcess(buildFfprobeArgs(outPath.string()), 20s, stopToken);
+      if (remuxProbeRes.cancelled) return false;
+      const auto remuxInfo = (!remuxProbeRes.timedOut && remuxProbeRes.exitCode == 0)
+                                 ? parseFfprobeJson(remuxProbeRes.output, cfg.maxDurationMs)
+                                 : std::nullopt;
+      if (remuxInfo) {
+        const auto neutRes = neutralizeMp4MetadataFile(outPath);
+        const auto scan = neutRes.ok ? scanMp4PrivacyFile(outPath) : Mp4PrivacyScan{};
+        if (neutRes.ok && scan.clean()) {
+          outInfo = remuxInfo;
+          usedFastRemux = true;
+        }
+      }
+      if (!usedFastRemux) {
+        std::error_code ec;
+        std::filesystem::remove(outPath, ec);
+        log::info("fast remux fallback to full transcode");
+      }
+    } else {
+      std::error_code ec;
+      std::filesystem::remove(outPath, ec);
+      log::info("fast remux failed, falling back to full transcode");
+    }
   }
 
-  // 4. 探测成品 MP4 的真实输出宽高与时长（缩放后尺寸以成品为准）
-  const auto outProbeRes = runProcess(buildFfprobeArgs(outPath.string()), 15s, stopToken);
-  if (outProbeRes.cancelled) return false;
-  const auto outInfo = parseFfprobeJson(outProbeRes.output, cfg.maxDurationMs);
-  if (!outInfo) {
-    failJob("internal", "视频封装异常，请重试");
-    return true;
-  }
-  // 原片时长未知时，ffmpeg 的 -t 上限可能已把超长视频静默截断：
-  // 成品时长贴近上限即说明原片大概率超过 60 秒，按超长拒收，绝不把截断片段当成完整视频发布。
-  if (probeInfo->durationMs == 0 && outInfo->durationMs >= cfg.maxDurationMs - 200) {
-    failJob("invalid_input", "视频时长或尺寸超出限制（最长 60 秒）");
-    return true;
+  if (!usedFastRemux) {
+    const auto transcodeArgs = buildTranscodeArgs(rawPath.string(), outPath.string(), cfg.ffmpegThreads,
+                                                  cfg.maxDurationMs, probeInfo->videoStreamIndex,
+                                                  probeInfo->audioStreamIndex);
+    const auto transRes = runProcess(transcodeArgs, std::chrono::seconds(cfg.timeoutSec), stopToken);
+    if (transRes.cancelled) return false;
+    if (transRes.timedOut || transRes.exitCode != 0) {
+      failJob("invalid_input", "视频处理超时或格式不支持，换一段再试");
+      return true;
+    }
+
+    // 4. 探测成品 MP4 的真实输出宽高与时长（缩放后尺寸以成品为准）
+    const auto outProbeRes = runProcess(buildFfprobeArgs(outPath.string()), 20s, stopToken);
+    if (outProbeRes.cancelled) return false;
+    outInfo = (!outProbeRes.timedOut && outProbeRes.exitCode == 0)
+                  ? parseFfprobeJson(outProbeRes.output, cfg.maxDurationMs)
+                  : std::nullopt;
+    if (!outInfo) {
+      failJob("internal", "视频封装异常，请重试");
+      return true;
+    }
+    // 原片时长未知时，ffmpeg 的 -t 上限可能已把超长视频静默截断：
+    // 成品时长贴近上限即说明原片大概率超过 60 分钟，按超长拒收，绝不把截断片段当成完整视频发布。
+    if (probeInfo->durationMs == 0 && outInfo->durationMs >= cfg.maxDurationMs - 200) {
+      failJob("invalid_input", "视频时长或尺寸超出限制（最长 60 分钟）");
+      return true;
+    }
+
+    // 5. O(1) 内存流式原地中和残留元数据盒并执行 ISO-BMFF 复检（严防 512m 容器读入大视频 OOM）
+    const auto neutRes = neutralizeMp4MetadataFile(outPath);
+    if (!neutRes.ok) {
+      failJob("internal", "清洗转码视频失败");
+      return true;
+    }
+    const auto scan = scanMp4PrivacyFile(outPath);
+    if (!scan.clean()) {
+      log::warn("mp4 privacy scan rejected output");
+      failJob("invalid_input", "视频包含无法清除的定位元数据，换一段再试");
+      return true;
+    }
   }
 
-  // 5. 原地中和 ffmpeg 封装残留盒子（udta/meta/uuid 等改为等长 free + 清零），再做 ISO-BMFF 零拷贝复检
-  std::vector<std::byte> mp4Bytes;
-  if (!readFileBytes(outPath, mp4Bytes)) {
-    failJob("internal", "读取转码视频失败");
-    return true;
-  }
-  if (neutralizeMp4Metadata(mp4Bytes) && !writeFileBytes(outPath, mp4Bytes)) {
-    failJob("internal", "写入清洗后视频失败");
-    return true;
-  }
-  const auto scan = scanMp4Privacy(mp4Bytes);
-  if (!scan.clean()) {
-    log::warn("mp4 privacy scan rejected output");
-    failJob("invalid_input", "视频包含无法清除的定位元数据，换一段再试");
-    return true;
-  }
-
-  // 6. 从已清洗的成品 MP4 抽封面帧（避免原片带 GPS 信息漏进图片）
+  // 6. 从已清洗的成品 MP4 抽封面帧（避免原片带 GPS 信息漏进图片）；指定时刻抽帧失败时自动兜底回退 0ms
   const std::int64_t safePosterMs =
       std::clamp<std::int64_t>(posterMs, 0, std::max<std::int64_t>(0, outInfo->durationMs - 100));
-  const auto posterArgs = buildPosterArgs(outPath.string(), posterPath.string(), safePosterMs);
-  const auto posterRes = runProcess(posterArgs, 15s, stopToken);
+  auto posterRes = runProcess(buildPosterArgs(outPath.string(), posterPath.string(), safePosterMs), 20s, stopToken);
   if (posterRes.cancelled) return false;
+  if ((posterRes.timedOut || posterRes.exitCode != 0) && safePosterMs > 0) {
+    posterRes = runProcess(buildPosterArgs(outPath.string(), posterPath.string(), 0), 20s, stopToken);
+    if (posterRes.cancelled) return false;
+  }
   if (posterRes.timedOut || posterRes.exitCode != 0) {
     failJob("internal", "视频封面截取失败，请重试");
     return true;
   }
 
-  // 7. 上传成品 MP4 与封面，再清理 staging 原片并发布 ready 结果
-  const auto upVid = s3.uploadFromFile(objectKey, outPath, "video/mp4");
-  const auto upPoster = s3.uploadFromFile(posterKey, posterPath, "image/jpeg");
-  if (!upVid.ok || !upPoster.ok) {
-    if (upVid.ok) (void)s3.deleteObject(objectKey);
-    if (upPoster.ok) (void)s3.deleteObject(posterKey);
-    failJob("internal", "上传转码结果失败，请重试");
-    return true;
+  // 6.5 校验成品体积未超 PostgreSQL media_videos.byte_size (int32) 上限，防结果消费者入库 22003 死循环
+  {
+    std::error_code szEc;
+    const auto outBytes = std::filesystem::file_size(outPath, szEc);
+    if (szEc || outBytes == 0 ||
+        outBytes > static_cast<std::uintmax_t>(std::numeric_limits<std::int32_t>::max())) {
+      failJob("invalid_input", "转码后视频体积过大，请缩短时长或压缩后再试");
+      return true;
+    }
   }
 
-  (void)s3.deleteObject(stagingKey);
-  publishResult(redis, resStream, mediaId, "ready", objectKey, posterKey, outInfo->width, outInfo->height,
-                outInfo->durationMs, upVid.byteSize, "", "");
-  log::info("transcoded video ready duration_ms=" + std::to_string(outInfo->durationMs) +
-            " bytes=" + std::to_string(upVid.byteSize));
+  // 7. 并行上传成品 MP4 与封面图（子线程内捕获全部异常防 std::terminate），再清理 staging 原片并发布 ready 结果
+  S3TransferResult upPoster;
+  {
+    std::jthread posterUploadThread([&] {
+      try {
+        upPoster = s3.uploadFromFile(posterKey, posterPath, "image/jpeg");
+      } catch (...) {
+        upPoster.ok = false;
+        upPoster.errorReason = "上传封面失败";
+      }
+    });
+    // 主线程同步上传成品视频，退出作用域自动 join 封面上传线程
+    const auto upVid = s3.uploadFromFile(objectKey, outPath, "video/mp4");
+    posterUploadThread.join();
+    if (!upVid.ok || !upPoster.ok) {
+      if (upVid.ok) (void)s3.deleteObject(objectKey);
+      if (upPoster.ok) (void)s3.deleteObject(posterKey);
+      failJob("internal", "上传转码结果失败，请重试");
+      return true;
+    }
+    (void)s3.deleteObject(stagingKey);
+    publishResult(redis, resStream, mediaId, "ready", objectKey, posterKey, outInfo->width, outInfo->height,
+                  outInfo->durationMs, upVid.byteSize, "", "");
+    log::info(std::string{"video ready mode="} + (usedFastRemux ? "remux" : "transcode") +
+              " duration_ms=" + std::to_string(outInfo->durationMs) + " bytes=" + std::to_string(upVid.byteSize));
+  }
   return true;
 }
 
@@ -313,9 +374,22 @@ bool handleJob(sw::redis::Redis& redis,
 VideoWorker::VideoWorker(WorkerConfig cfg) : cfg_{std::move(cfg)} {}
 
 int VideoWorker::run(std::stop_token stopToken) {
+  // 启动时清扫上次崩溃/SIGKILL 遗留在 workDir 的孤儿临时目录，避免大视频残留占满容器 /tmp
+  {
+    std::error_code sweepEc;
+    if (std::filesystem::exists(cfg_.workDir, sweepEc)) {
+      for (const auto& entry : std::filesystem::directory_iterator(cfg_.workDir, sweepEc)) {
+        std::filesystem::remove_all(entry.path(), sweepEc);
+      }
+    }
+  }
+
   const S3Client s3{cfg_};
   const std::string jobs = jobsStream(cfg_);
   const std::string hbKey = heartbeatKey(cfg_);
+  // 悬挂任务接管阈值覆盖「下载 600s + remux 回退 300s + 转码 timeoutSec + 上传 600s」，防多副本过早 XAUTOCLAIM 竞态
+  const long long claimIdleMs =
+      std::max<long long>(180'000, static_cast<long long>(cfg_.timeoutSec + 1500) * 1000LL);
 
   // 独立心跳线程（std::jthread + stop_token）：复用长连接每 10 秒刷新心跳键，零敏感日志
   std::jthread hbThread([this, &hbKey](std::stop_token st) {
@@ -354,10 +428,10 @@ int VideoWorker::run(std::stop_token stopToken) {
         std::vector<StreamEntry> entries;
         bool fromAutoclaim = false;
 
-        // 1. 优先用 XAUTOCLAIM 接管超过 180s 未 ACK 的悬挂任务（Worker 重启或崩溃恢复）
+        // 1. 优先用 XAUTOCLAIM 接管超期未 ACK 的悬挂任务（Worker 重启或崩溃恢复）
         try {
           auto reply = redis.command("XAUTOCLAIM", jobs, cfg_.groupName, cfg_.consumerName,
-                                     std::to_string(kClaimIdleMs), "0-0", "COUNT", "1");
+                                     std::to_string(claimIdleMs), "0-0", "COUNT", "1");
           if (reply && reply->type == REDIS_REPLY_ARRAY && reply->elements >= 2) {
             const auto* msgList = reply->element[1];
             if (msgList && msgList->type == REDIS_REPLY_ARRAY) {
@@ -395,7 +469,7 @@ int VideoWorker::run(std::stop_token stopToken) {
           }
         }
 
-        // 3. 严格单并发串行转码并 ACK，防止 2C2G 节点同时拉起多个 ffmpeg 打满 CPU/内存
+        // 3. 严格单并发串行处理并 ACK，防止 2C2G 节点同时拉起多个 ffmpeg 打满 CPU/内存
         for (const auto& [msgId, attrsOpt] : entries) {
           if (stopToken.stop_requested()) break;
           if (!attrsOpt.has_value()) {

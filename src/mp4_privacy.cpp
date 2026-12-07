@@ -1,15 +1,23 @@
 #include "mp4_privacy.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <string_view>
+
+#include "raii.hpp"
 
 namespace gs::vid {
 namespace {
 
 constexpr int kMaxBoxDepth = 16;
 constexpr std::size_t kMaxBoxCount = 100'000;
+constexpr std::size_t kZeroChunkBytes = 64 * 1024;
 
 std::uint32_t readU32Be(std::span<const std::byte> s) noexcept {
   return (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(s[0])) << 24) |
@@ -67,8 +75,9 @@ bool isForbiddenAtom(std::span<const std::byte> type) noexcept {
 }
 
 bool isUnneutralizableAtom(std::span<const std::byte> type) noexcept {
-  // cmov（压缩头）与 gps （mdat 内轨迹索引）即使抹掉盒子头也无法保证干净或可播，保留原标签让复检直接拦截
-  return fourccEquals(type, {'c', 'm', 'o', 'v'}) || fourccEquals(type, {'g', 'p', 's', ' '});
+  // cmov（压缩头）与 gps /gpso（行车记录仪 mdat 内轨迹偏移索引）即使抹掉盒子头也无法清掉 mdat 坐标，保留原标签让复检直接拦截
+  return fourccEquals(type, {'c', 'm', 'o', 'v'}) || fourccEquals(type, {'g', 'p', 's', ' '}) ||
+         fourccEquals(type, {'g', 'p', 's', 'o'});
 }
 
 bool isPaddingAtom(std::span<const std::byte> type) noexcept {
@@ -95,6 +104,10 @@ bool isContainerAtom(std::span<const std::byte> type) noexcept {
   return false;
 }
 
+bool isAllowedHandlerType(std::span<const std::byte> hdlrType) noexcept {
+  return fourccEquals(hdlrType, {'v', 'i', 'd', 'e'}) || fourccEquals(hdlrType, {'s', 'o', 'u', 'n'});
+}
+
 struct ScanState {
   std::size_t boxCount = 0;
   bool malformed = false;
@@ -103,7 +116,7 @@ struct ScanState {
   std::vector<std::string> hits;
 };
 
-void scanBoxes(std::span<const std::byte> span, int depth, ScanState& st) {
+void scanBoxes(std::span<const std::byte> span, int depth, bool inMdia, ScanState& st) {
   if (depth > kMaxBoxDepth) {
     st.malformed = true;
     return;
@@ -150,8 +163,20 @@ void scanBoxes(std::span<const std::byte> span, int depth, ScanState& st) {
 
     if (isForbiddenAtom(type)) {
       st.hits.push_back(fourccLabel(type));
+    } else if (inMdia && fourccEquals(type, {'h', 'd', 'l', 'r'})) {
+      // 校验 mdia/hdlr 仅允许 vide/soun 音视频轨；拒绝 gpmd/tmcd/meta/text 等隐藏数据轨
+      const std::size_t payloadLen = boxLen - headerSize;
+      if (payloadLen < 12) {
+        st.malformed = true;
+        return;
+      }
+      const auto handlerType = span.subspan(offset + headerSize + 8, 4);
+      if (!isAllowedHandlerType(handlerType)) {
+        st.hits.push_back("hdlr:" + fourccLabel(handlerType));
+      }
     } else if (isContainerAtom(type)) {
-      scanBoxes(span.subspan(offset + headerSize, boxLen - headerSize), depth + 1, st);
+      const bool childIsMdia = fourccEquals(type, {'m', 'd', 'i', 'a'});
+      scanBoxes(span.subspan(offset + headerSize, boxLen - headerSize), depth + 1, childIsMdia, st);
       if (st.malformed) return;
     }
 
@@ -209,13 +234,200 @@ bool neutralizeBoxes(std::span<std::byte> span, int depth, std::size_t& boxCount
   return changed;
 }
 
+// ---------------------------------------------------------------- POSIX pread/pwrite 流式文件审计
+
+bool preadExact(int fd, std::uint64_t offset, std::span<std::byte> buf) noexcept {
+  std::size_t done = 0;
+  while (done < buf.size()) {
+    const ssize_t n = ::pread(fd, buf.data() + done, buf.size() - done, static_cast<off_t>(offset + done));
+    if (n > 0) {
+      done += static_cast<std::size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool pwriteExact(int fd, std::uint64_t offset, std::span<const std::byte> buf) noexcept {
+  std::size_t done = 0;
+  while (done < buf.size()) {
+    const ssize_t n = ::pwrite(fd, buf.data() + done, buf.size() - done, static_cast<off_t>(offset + done));
+    if (n > 0) {
+      done += static_cast<std::size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool zeroFileRange(int fd, std::uint64_t offset, std::uint64_t len) noexcept {
+  static constexpr std::array<std::byte, kZeroChunkBytes> kZeros{};
+  std::uint64_t pos = offset;
+  std::uint64_t left = len;
+  while (left > 0) {
+    const std::size_t step = static_cast<std::size_t>(std::min<std::uint64_t>(left, kZeros.size()));
+    if (!pwriteExact(fd, pos, std::span<const std::byte>{kZeros.data(), step})) return false;
+    pos += step;
+    left -= step;
+  }
+  return true;
+}
+
+bool scrubNonZeroRange(int fd, std::uint64_t offset, std::uint64_t len, bool& changed) noexcept {
+  std::array<std::byte, kZeroChunkBytes> buf{};
+  static constexpr std::array<std::byte, kZeroChunkBytes> kZeros{};
+  std::uint64_t pos = offset;
+  std::uint64_t left = len;
+  while (left > 0) {
+    const std::size_t step = static_cast<std::size_t>(std::min<std::uint64_t>(left, buf.size()));
+    if (!preadExact(fd, pos, std::span<std::byte>{buf.data(), step})) return false;
+    const bool nonZero = std::any_of(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(step),
+                                     [](std::byte b) { return b != std::byte{0}; });
+    if (nonZero) {
+      if (!pwriteExact(fd, pos, std::span<const std::byte>{kZeros.data(), step})) return false;
+      changed = true;
+    }
+    pos += step;
+    left -= step;
+  }
+  return true;
+}
+
+void scanBoxesFile(int fd, std::uint64_t start, std::uint64_t end, int depth, bool inMdia, ScanState& st) {
+  if (depth > kMaxBoxDepth) {
+    st.malformed = true;
+    return;
+  }
+  std::uint64_t offset = start;
+  std::array<std::byte, 16> hdr{};
+  while (offset < end) {
+    if (end - offset < 8 || ++st.boxCount > kMaxBoxCount) {
+      st.malformed = true;
+      return;
+    }
+    if (!preadExact(fd, offset, std::span<std::byte>{hdr.data(), 8})) {
+      st.malformed = true;
+      return;
+    }
+    const std::uint32_t size32 = readU32Be(std::span<const std::byte>{hdr.data(), 4});
+    const auto type = std::span<const std::byte>{hdr.data() + 4, 4};
+
+    std::uint64_t headerSize = 8;
+    std::uint64_t boxSize = size32;
+    if (size32 == 1) {
+      if (end - offset < 16 || !preadExact(fd, offset + 8, std::span<std::byte>{hdr.data() + 8, 8})) {
+        st.malformed = true;
+        return;
+      }
+      boxSize = readU64Be(std::span<const std::byte>{hdr.data() + 8, 8});
+      headerSize = 16;
+    } else if (size32 == 0) {
+      if (depth != 0) {
+        st.malformed = true;
+        return;
+      }
+      boxSize = end - offset;
+    }
+
+    if (boxSize < headerSize || boxSize > end - offset) {
+      st.malformed = true;
+      return;
+    }
+
+    if (depth == 0) {
+      if (fourccEquals(type, {'f', 't', 'y', 'p'})) st.seenFtyp = true;
+      if (fourccEquals(type, {'m', 'o', 'o', 'v'})) st.seenMoov = true;
+    }
+
+    if (isForbiddenAtom(type)) {
+      st.hits.push_back(fourccLabel(type));
+    } else if (inMdia && fourccEquals(type, {'h', 'd', 'l', 'r'})) {
+      const std::uint64_t payloadLen = boxSize - headerSize;
+      if (payloadLen < 12) {
+        st.malformed = true;
+        return;
+      }
+      std::array<std::byte, 4> handlerType{};
+      if (!preadExact(fd, offset + headerSize + 8, handlerType)) {
+        st.malformed = true;
+        return;
+      }
+      if (!isAllowedHandlerType(handlerType)) {
+        st.hits.push_back("hdlr:" + fourccLabel(handlerType));
+      }
+    } else if (isContainerAtom(type)) {
+      const bool childIsMdia = fourccEquals(type, {'m', 'd', 'i', 'a'});
+      scanBoxesFile(fd, offset + headerSize, offset + boxSize, depth + 1, childIsMdia, st);
+      if (st.malformed) return;
+    }
+    // 非容器盒（尤其是占文件 99.9% 的 mdat）直接步进跳过，零字节拷贝、O(1) 内存
+
+    offset += boxSize;
+  }
+}
+
+bool neutralizeBoxesFile(int fd,
+                         std::uint64_t start,
+                         std::uint64_t end,
+                         int depth,
+                         std::size_t& boxCount,
+                         bool& changed) noexcept {
+  if (depth > kMaxBoxDepth) return true;
+  std::uint64_t offset = start;
+  std::array<std::byte, 16> hdr{};
+  static constexpr std::array<std::byte, 4> kFreeTag = {
+      std::byte{'f'}, std::byte{'r'}, std::byte{'e'}, std::byte{'e'}};
+
+  while (offset < end) {
+    if (end - offset < 8 || ++boxCount > kMaxBoxCount) break;
+    if (!preadExact(fd, offset, std::span<std::byte>{hdr.data(), 8})) return false;
+    const std::uint32_t size32 = readU32Be(std::span<const std::byte>{hdr.data(), 4});
+    const auto type = std::span<const std::byte>{hdr.data() + 4, 4};
+
+    std::uint64_t headerSize = 8;
+    std::uint64_t boxSize = size32;
+    if (size32 == 1) {
+      if (end - offset < 16) break;
+      if (!preadExact(fd, offset + 8, std::span<std::byte>{hdr.data() + 8, 8})) return false;
+      boxSize = readU64Be(std::span<const std::byte>{hdr.data() + 8, 8});
+      headerSize = 16;
+    } else if (size32 == 0) {
+      if (depth != 0) break;
+      boxSize = end - offset;
+    }
+
+    if (boxSize < headerSize || boxSize > end - offset) break;
+
+    if (isForbiddenAtom(type) && !isUnneutralizableAtom(type)) {
+      if (!pwriteExact(fd, offset + 4, kFreeTag)) return false;
+      if (boxSize > headerSize && !zeroFileRange(fd, offset + headerSize, boxSize - headerSize)) return false;
+      changed = true;
+    } else if (isPaddingAtom(type)) {
+      if (boxSize > headerSize && !scrubNonZeroRange(fd, offset + headerSize, boxSize - headerSize, changed)) {
+        return false;
+      }
+    } else if (isContainerAtom(type)) {
+      if (!neutralizeBoxesFile(fd, offset + headerSize, offset + boxSize, depth + 1, boxCount, changed)) return false;
+    }
+
+    offset += boxSize;
+  }
+  return true;
+}
+
 }  // namespace
 
 Mp4PrivacyScan scanMp4Privacy(std::span<const std::byte> data) {
   Mp4PrivacyScan out;
   if (data.size() < 16) return out;
   ScanState st;
-  scanBoxes(data, 0, st);
+  scanBoxes(data, 0, false, st);
   out.forbiddenAtoms = std::move(st.hits);
   out.validContainer = !st.malformed && st.seenFtyp && st.seenMoov;
   return out;
@@ -225,6 +437,35 @@ bool neutralizeMp4Metadata(std::span<std::byte> data) noexcept {
   if (data.size() < 16) return false;
   std::size_t boxCount = 0;
   return neutralizeBoxes(data, 0, boxCount);
+}
+
+Mp4PrivacyScan scanMp4PrivacyFile(const std::filesystem::path& path) {
+  Mp4PrivacyScan out;
+  UniqueFd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (!fd) return out;
+  struct stat stBuf {};
+  if (::fstat(fd.get(), &stBuf) != 0 || stBuf.st_size < 16) return out;
+  ScanState st;
+  scanBoxesFile(fd.get(), 0, static_cast<std::uint64_t>(stBuf.st_size), 0, false, st);
+  out.forbiddenAtoms = std::move(st.hits);
+  out.validContainer = !st.malformed && st.seenFtyp && st.seenMoov;
+  return out;
+}
+
+NeutralizeFileResult neutralizeMp4MetadataFile(const std::filesystem::path& path) noexcept {
+  NeutralizeFileResult res;
+  UniqueFd fd{::open(path.c_str(), O_RDWR | O_CLOEXEC)};
+  if (!fd) return res;
+  struct stat stBuf {};
+  if (::fstat(fd.get(), &stBuf) != 0 || stBuf.st_size < 16) return res;
+  std::size_t boxCount = 0;
+  bool changed = false;
+  if (!neutralizeBoxesFile(fd.get(), 0, static_cast<std::uint64_t>(stBuf.st_size), 0, boxCount, changed)) {
+    return res;
+  }
+  res.ok = true;
+  res.changed = changed;
+  return res;
 }
 
 }  // namespace gs::vid

@@ -19,7 +19,11 @@ int main() {
 
   const auto cfg = gs::vid::loadConfigFromEnv();
   CHECK(cfg.streamPrefix == "gs:vid:unit");
-  CHECK(cfg.ffmpegThreads == 1);
+  // 超出 1..16 合法区间的环境变量回退默认值 2
+  CHECK(cfg.ffmpegThreads == 2);
+  CHECK(cfg.maxDurationMs == 3'601'000);
+  CHECK(cfg.maxBytes == 1024LL * 1024 * 1024);
+  CHECK(cfg.timeoutSec == 1800);
   CHECK(cfg.s3Endpoint == "http://rustfs:9000");
   CHECK(cfg.s3ForcePathStyle == false);
   CHECK(gs::vid::heartbeatKey(cfg) == "gs:vid:unit:worker:hb");

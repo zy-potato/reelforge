@@ -1,6 +1,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include "mp4_privacy.hpp"
@@ -39,14 +41,27 @@ std::vector<std::byte> makeAtom(std::uint8_t a, std::uint8_t b, std::uint8_t c, 
   return box;
 }
 
+std::vector<std::byte> makeHdlrPayload(char a, char b, char c, char d) {
+  // FullBox(4) + pre_defined(4) + handler_type(4)
+  return {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0},
+          std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0},
+          std::byte{static_cast<unsigned char>(a)}, std::byte{static_cast<unsigned char>(b)},
+          std::byte{static_cast<unsigned char>(c)}, std::byte{static_cast<unsigned char>(d)}};
+}
+
 }  // namespace
 
 int main() {
-  // 1. 干净 MP4 容器放行
+  // 1. 干净 MP4 容器（含 vide 轨道）放行
   {
     const auto ftyp = makeAtom('f', 't', 'y', 'p', {std::byte{'i'}, std::byte{'s'}, std::byte{'o'}, std::byte{'m'}});
     const auto mvhd = makeAtom('m', 'v', 'h', 'd', {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}});
-    const auto moov = makeAtom('m', 'o', 'o', 'v', mvhd);
+    const auto hdlr = makeAtom('h', 'd', 'l', 'r', makeHdlrPayload('v', 'i', 'd', 'e'));
+    const auto mdia = makeAtom('m', 'd', 'i', 'a', hdlr);
+    const auto trak = makeAtom('t', 'r', 'a', 'k', mdia);
+    std::vector<std::byte> moovPayload = mvhd;
+    moovPayload.insert(moovPayload.end(), trak.begin(), trak.end());
+    const auto moov = makeAtom('m', 'o', 'o', 'v', moovPayload);
     std::vector<std::byte> mp4 = ftyp;
     mp4.insert(mp4.end(), moov.begin(), moov.end());
 
@@ -99,7 +114,7 @@ int main() {
     CHECK(!scan.clean());
   }
 
-  // 4. cmov（压缩头）无法审计，即使调用 neutralizeMp4Metadata 仍须被 scanMp4Privacy 拒收
+  // 4. cmov（压缩头）与 gpso（mdat 内 GPS 偏移索引）无法安全中和，即使调用 neutralize 仍须被 scan 拒收
   {
     const auto ftyp = makeAtom('f', 't', 'y', 'p', {std::byte{'i'}, std::byte{'s'}, std::byte{'o'}, std::byte{'m'}});
     const auto cmov = makeAtom('c', 'm', 'o', 'v', {std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}});
@@ -110,6 +125,64 @@ int main() {
     (void)gs::vid::neutralizeMp4Metadata(mp4);
     const auto scan = gs::vid::scanMp4Privacy(mp4);
     CHECK(!scan.clean());
+  }
+  {
+    const auto ftyp = makeAtom('f', 't', 'y', 'p', {std::byte{'i'}, std::byte{'s'}, std::byte{'o'}, std::byte{'m'}});
+    const auto gpso = makeAtom('g', 'p', 's', 'o', {std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}});
+    const auto moov = makeAtom('m', 'o', 'o', 'v', gpso);
+    std::vector<std::byte> mp4 = ftyp;
+    mp4.insert(mp4.end(), moov.begin(), moov.end());
+
+    (void)gs::vid::neutralizeMp4Metadata(mp4);
+    const auto scan = gs::vid::scanMp4Privacy(mp4);
+    CHECK(!scan.clean());
+  }
+
+  // 5. 非音视频轨（如 GoPro/相机 gpmd GPS 元数据轨）必须被拒收
+  {
+    const auto ftyp = makeAtom('f', 't', 'y', 'p', {std::byte{'i'}, std::byte{'s'}, std::byte{'o'}, std::byte{'m'}});
+    const auto hdlr = makeAtom('h', 'd', 'l', 'r', makeHdlrPayload('g', 'p', 'm', 'd'));
+    const auto mdia = makeAtom('m', 'd', 'i', 'a', hdlr);
+    const auto trak = makeAtom('t', 'r', 'a', 'k', mdia);
+    const auto moov = makeAtom('m', 'o', 'o', 'v', trak);
+    std::vector<std::byte> mp4 = ftyp;
+    mp4.insert(mp4.end(), moov.begin(), moov.end());
+
+    const auto scan = gs::vid::scanMp4Privacy(mp4);
+    CHECK(!scan.clean());
+    CHECK(scan.forbiddenAtoms.size() == 1);
+  }
+
+  // 6. 流式文件版 neutralizeMp4MetadataFile + scanMp4PrivacyFile：跳过 mdat、原地清零 udta/free
+  {
+    const auto ftyp = makeAtom('f', 't', 'y', 'p', {std::byte{'i'}, std::byte{'s'}, std::byte{'o'}, std::byte{'m'}});
+    const auto dirtyFree = makeAtom('f', 'r', 'e', 'e', {std::byte{'L'}, std::byte{'O'}, std::byte{'C'}});
+    const auto udta = makeAtom('u', 'd', 't', 'a', {std::byte{'+'}, std::byte{'3'}, std::byte{'1'}});
+    const auto hdlr = makeAtom('h', 'd', 'l', 'r', makeHdlrPayload('v', 'i', 'd', 'e'));
+    const auto trak = makeAtom('t', 'r', 'a', 'k', makeAtom('m', 'd', 'i', 'a', hdlr));
+    std::vector<std::byte> moovPayload = trak;
+    moovPayload.insert(moovPayload.end(), udta.begin(), udta.end());
+    const auto moov = makeAtom('m', 'o', 'o', 'v', moovPayload);
+    const auto mdat = makeAtom('m', 'd', 'a', 't', std::vector<std::byte>(128 * 1024, std::byte{0x5a}));
+
+    std::vector<std::byte> mp4 = ftyp;
+    mp4.insert(mp4.end(), dirtyFree.begin(), dirtyFree.end());
+    mp4.insert(mp4.end(), moov.begin(), moov.end());
+    mp4.insert(mp4.end(), mdat.begin(), mdat.end());
+
+    const auto tmpPath = std::filesystem::temp_directory_path() / "gs_mp4_privacy_stream_test.mp4";
+    {
+      std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+      ofs.write(reinterpret_cast<const char*>(mp4.data()), static_cast<std::streamsize>(mp4.size()));
+    }
+    CHECK(!gs::vid::scanMp4PrivacyFile(tmpPath).clean());
+    const auto neut = gs::vid::neutralizeMp4MetadataFile(tmpPath);
+    CHECK(neut.ok);
+    CHECK(neut.changed);
+    const auto after = gs::vid::scanMp4PrivacyFile(tmpPath);
+    CHECK(after.clean());
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
   }
 
   return 0;

@@ -60,10 +60,10 @@ WorkerConfig loadConfigFromEnv() {
   cfg.s3SecretKey = envStr("GS_VID_S3_SECRET_KEY", cfg.s3SecretKey);
   cfg.s3ForcePathStyle = envBool("GS_VID_S3_FORCE_PATH_STYLE", true);
   cfg.workDir = envStr("GS_VID_WORK_DIR", cfg.workDir);
-  cfg.ffmpegThreads = static_cast<int>(envI64("GS_VID_FFMPEG_THREADS", 1, 1, 4));
-  cfg.maxBytes = envI64("GS_VID_MAX_BYTES", 50LL * 1024 * 1024, 1024, 200LL * 1024 * 1024);
-  cfg.maxDurationMs = envI64("GS_VID_MAX_DURATION_MS", 61'000, 1000, 180'000);
-  cfg.timeoutSec = static_cast<int>(envI64("GS_VID_TIMEOUT_SEC", 120, 10, 600));
+  cfg.ffmpegThreads = static_cast<int>(envI64("GS_VID_FFMPEG_THREADS", 2, 1, 16));
+  cfg.maxBytes = envI64("GS_VID_MAX_BYTES", 1024LL * 1024 * 1024, 1024, 2000LL * 1024 * 1024);
+  cfg.maxDurationMs = envI64("GS_VID_MAX_DURATION_MS", 3'601'000, 1000, 7'201'000);
+  cfg.timeoutSec = static_cast<int>(envI64("GS_VID_TIMEOUT_SEC", 1800, 10, 7200));
   return cfg;
 }
 

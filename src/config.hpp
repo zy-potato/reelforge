@@ -18,10 +18,14 @@ struct WorkerConfig {
   // V1.3-2：本机 RustFS/R2 用 path-style (true)；阿里云 OSS / 腾讯云 COS 用 virtual-hosted style (false)
   bool s3ForcePathStyle = true;
   std::string workDir = "/tmp/gs-vid";
-  int ffmpegThreads = 1;
-  std::int64_t maxBytes = 50LL * 1024 * 1024;
-  std::int64_t maxDurationMs = 61'000;
-  int timeoutSec = 120;
+  // 默认 2 线程兼顾 2C 服务器负载与转码提速；可通过 GS_VID_FFMPEG_THREADS 在 1..16 间调优
+  int ffmpegThreads = 2;
+  // 配合 60 分钟视频放宽默认体积上限至 1 GiB（仍受 PG media_videos.byte_size 32 位 int 上限约束）
+  std::int64_t maxBytes = 1024LL * 1024 * 1024;
+  // 60 分钟（3,600,000 ms）+ 1 秒拍摄容差，与前端/后端 POST_VIDEO_MAX_MS + POST_VIDEO_TOLERANCE_MS 一致
+  std::int64_t maxDurationMs = 3'601'000;
+  // 60 分钟非 H.264 视频可能需较长转码时间，默认 30 分钟超时（可通过 GS_VID_TIMEOUT_SEC 调整）
+  int timeoutSec = 1800;
 };
 
 [[nodiscard]] WorkerConfig loadConfigFromEnv();

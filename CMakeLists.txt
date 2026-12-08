@@ -61,7 +61,8 @@ add_library(gs_vid_core STATIC
   src/sigv4.cpp
   src/mp4_privacy.cpp
   src/ffmpeg_cmd.cpp
-  src/process.cpp)
+  src/process.cpp
+  src/thread_pool.cpp)
 target_include_directories(gs_vid_core PUBLIC src)
 target_link_libraries(gs_vid_core PUBLIC nlohmann_json::nlohmann_json Threads::Threads)
 target_compile_options(gs_vid_core PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
@@ -98,7 +99,7 @@ endif()
 
 if(GS_BUILD_TESTS)
   enable_testing()
-  foreach(t config_test sigv4_test mp4_privacy_test ffmpeg_cmd_test process_test)
+  foreach(t config_test sigv4_test mp4_privacy_test ffmpeg_cmd_test process_test thread_pool_test coro_task_test lane_isolation_test)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE gs_vid_core)
     target_compile_options(${t} PRIVATE -Wall -Wextra)

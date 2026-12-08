@@ -8,23 +8,30 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "coro_task.hpp"
 #include "ffmpeg_cmd.hpp"
 #include "log.hpp"
 #include "mp4_privacy.hpp"
 #include "process.hpp"
 #include "raii.hpp"
 #include "s3_client.hpp"
+#include "semaphore_guard.hpp"
+#include "thread_pool.hpp"
 
 namespace gs::vid {
 namespace {
@@ -35,6 +42,8 @@ constexpr int kMaxJobAttempts = 3;
 constexpr std::int64_t kHeartbeatTtlSec = 30;
 constexpr std::int64_t kHeartbeatFreshMs = 30'000;
 constexpr std::size_t kMaxLocalAttemptCache = 1024;
+constexpr std::ptrdiff_t kMaxWorkerSlots = 8;
+constexpr std::ptrdiff_t kMaxTranscodeSlots = 4;
 
 using Attrs = std::unordered_map<std::string, std::string>;
 using StreamEntry = std::pair<std::string, std::optional<Attrs>>;
@@ -137,48 +146,250 @@ int queryDeliveryCount(sw::redis::Redis& redis,
   return 1;
 }
 
-void publishResult(sw::redis::Redis& redis,
-                   const std::string& stream,
-                   const std::string& mediaId,
-                   const std::string& status,
-                   const std::string& objectKey,
-                   const std::string& posterKey,
-                   int width,
-                   int height,
-                   std::int64_t durationMs,
-                   std::int64_t byteSize,
-                   const std::string& errorCode,
-                   const std::string& errorReason) {
-  const std::vector<std::pair<std::string, std::string>> fields = {
-      {"media_id", mediaId},
-      {"status", status},
-      {"object_key", objectKey},
-      {"poster_key", posterKey},
-      {"width", std::to_string(width)},
-      {"height", std::to_string(height)},
-      {"duration_ms", std::to_string(durationMs)},
-      {"byte_size", std::to_string(byteSize)},
-      {"error_code", errorCode},
-      {"error_reason", errorReason},
+// ---------------------------------------------------------------- 连接隔离：单线程串行化 Redis 结果与 XACK 发送器
+//
+// 设计动机（LEARNING §2 · 线程安全与延迟隔离）：
+// 1. hiredis / sw::redis::Redis 单连接实例不是线程安全的，严禁多个工作线程直接共享同一连接；
+// 2. 若把结果回传塞回主消费循环，主循环阻塞在 XREADGROUP BLOCK 期间会拖慢秒级 Remux 的回执延迟；
+// 3. 独立 RedisResultDispatcher 线程独占一条 Redis 写连接，按严格 FIFO 顺序串行执行 XADD results 与 XACK jobs，
+//    既消除锁竞争与跨线程共享连接隐患，又保证「先落结果再 ACK、取消绝不 ACK」，且优雅停机时排空全部在途回执。
+struct ResultPayload {
+  std::string mediaId;
+  std::string status;
+  std::string objectKey;
+  std::string posterKey;
+  int width = 0;
+  int height = 0;
+  std::int64_t durationMs = 0;
+  std::int64_t byteSize = 0;
+  std::string errorCode;
+  std::string errorReason;
+};
+
+class RedisResultDispatcher {
+ public:
+  explicit RedisResultDispatcher(const WorkerConfig& cfg)
+      : redisUrl_{cfg.redisUrl},
+        jobs_{jobsStream(cfg)},
+        results_{resultsStream(cfg)},
+        group_{cfg.groupName},
+        thread_{[this] { runLoop(); }} {}
+
+  ~RedisResultDispatcher() { drainAndStop(); }
+
+  RedisResultDispatcher(const RedisResultDispatcher&) = delete;
+  RedisResultDispatcher& operator=(const RedisResultDispatcher&) = delete;
+
+  void enqueueResult(ResultPayload payload) {
+    {
+      std::lock_guard lock{mu_};
+      if (closing_) return;
+      queue_.push_back(Command{.result = std::move(payload), .ackMsgId = {}});
+    }
+    cv_.notify_one();
+  }
+
+  void enqueueAck(std::string msgId) {
+    if (msgId.empty()) return;
+    {
+      std::lock_guard lock{mu_};
+      if (closing_) return;
+      queue_.push_back(Command{.result = std::nullopt, .ackMsgId = std::move(msgId)});
+    }
+    cv_.notify_one();
+  }
+
+  void enqueueResultAndAck(ResultPayload payload, std::string msgId) {
+    {
+      std::lock_guard lock{mu_};
+      if (closing_) return;
+      queue_.push_back(Command{.result = std::move(payload), .ackMsgId = std::move(msgId)});
+    }
+    cv_.notify_one();
+  }
+
+  // 优雅停机：所有工作协程已结束入队后再调用，排空队列中全部结果与 XACK 后退出写线程
+  void drainAndStop() noexcept {
+    {
+      std::lock_guard lock{mu_};
+      closing_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+  }
+
+ private:
+  struct Command {
+    std::optional<ResultPayload> result;
+    std::string ackMsgId;
+    bool resultSent = false;
   };
-  redis.xadd(stream, "*", fields.begin(), fields.end());
+
+  void executeOne(sw::redis::Redis& redis, Command& cmd) {
+    // 严格先 XADD 再 XACK：
+    // 1. XADD 失败时抛出异常，绝不执行 XACK（消息保留在 PEL 等待 XAUTOCLAIM 恢复，不会永久卡在 processing）；
+    // 2. XADD 成功后标记 resultSent=true，若随后 XACK 瞬断重试，仅补发 XACK 而不重复写入结果流。
+    if (cmd.result && !cmd.resultSent) {
+      const auto& r = *cmd.result;
+      const std::vector<std::pair<std::string, std::string>> fields = {
+          {"media_id", r.mediaId},
+          {"status", r.status},
+          {"object_key", r.objectKey},
+          {"poster_key", r.posterKey},
+          {"width", std::to_string(r.width)},
+          {"height", std::to_string(r.height)},
+          {"duration_ms", std::to_string(r.durationMs)},
+          {"byte_size", std::to_string(r.byteSize)},
+          {"error_code", r.errorCode},
+          {"error_reason", r.errorReason},
+      };
+      redis.xadd(results_, "*", fields.begin(), fields.end());
+      cmd.resultSent = true;
+    }
+    if (!cmd.ackMsgId.empty()) {
+      redis.xack(jobs_, group_, cmd.ackMsgId);
+    }
+  }
+
+  void runLoop() {
+    std::optional<sw::redis::Redis> conn;
+    for (;;) {
+      Command cmd;
+      {
+        std::unique_lock lock{mu_};
+        cv_.wait(lock, [this] { return closing_ || !queue_.empty(); });
+        if (queue_.empty()) {
+          if (closing_) return;
+          continue;
+        }
+        cmd = std::move(queue_.front());
+        queue_.pop_front();
+      }
+
+      // 单条回执最多短暂重试 3 次，避免停机期间 Redis 不可用导致进程卡死超 stop_grace_period
+      for (int attempt = 0; attempt < 3; ++attempt) {
+        try {
+          if (!conn) conn.emplace(makeRedisClient(redisUrl_, 3000ms));
+          executeOne(*conn, cmd);
+          break;
+        } catch (const sw::redis::Error&) {
+          conn.reset();
+          log::warn("result dispatcher error category=redis_write");
+          std::this_thread::sleep_for(200ms);
+        } catch (const std::exception&) {
+          conn.reset();
+          log::warn("result dispatcher error category=exception");
+          std::this_thread::sleep_for(200ms);
+        }
+      }
+    }
+  }
+
+  std::string redisUrl_;
+  std::string jobs_;
+  std::string results_;
+  std::string group_;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<Command> queue_;
+  bool closing_ = false;
+  std::jthread thread_;
+};
+
+// 追踪当前所有在途协程的 msgId，防止极端短超时配置下 XAUTOCLAIM 重复拉取仍在执行的任务，
+// 并在优雅停机阶段准确等待全部在途协程销毁后再关闭线程池与结果发送器。
+class ActiveJobTracker {
+ public:
+  bool isActive(const std::string& msgId) const {
+    std::lock_guard lock{mu_};
+    return active_.contains(msgId);
+  }
+
+  bool tryRegister(const std::string& msgId) {
+    std::lock_guard lock{mu_};
+    return active_.insert(msgId).second;
+  }
+
+  void markDone(const std::string& msgId, bool completed) noexcept {
+    {
+      std::lock_guard lock{mu_};
+      active_.erase(msgId);
+      if (completed) {
+        try {
+          completed_.push_back(msgId);
+        } catch (...) {
+        }
+      }
+    }
+    cv_.notify_all();
+  }
+
+  // 主消费线程周期性收割已完成 msgId，安全清理 localAttempts（避免工作线程直接写主线程 map）
+  void drainCompleted(std::unordered_map<std::string, int>& localAttempts) {
+    std::vector<std::string> doneIds;
+    {
+      std::lock_guard lock{mu_};
+      doneIds.swap(completed_);
+    }
+    for (const auto& id : doneIds) {
+      localAttempts.erase(id);
+    }
+  }
+
+  void waitAllDone() {
+    std::unique_lock lock{mu_};
+    cv_.wait(lock, [this] { return active_.empty(); });
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::unordered_set<std::string> active_;
+  std::vector<std::string> completed_;
+};
+
+// 独立自由协程函数（遵循 C++ Core Guidelines CP.51，避免 lambda 协程闭包捕获悬空隐患）
+Task<S3TransferResult> uploadFileOnPool(ThreadPool& pool,
+                                        const S3Client& s3,
+                                        std::string key,
+                                        std::filesystem::path filePath,
+                                        std::string contentType,
+                                        std::stop_token stopToken) {
+  co_await scheduleOn(pool, stopToken);
+  co_return s3.uploadFromFile(key, filePath, contentType, stopToken);
 }
 
-bool handleJob(sw::redis::Redis& redis,
-               const WorkerConfig& cfg,
-               const S3Client& s3,
-               const Attrs& attrs,
-               std::stop_token stopToken) {
+// ---------------------------------------------------------------- 无栈协程视频处理流水线
+
+Task<bool> handleJobCoro(const WorkerConfig& cfg,
+                         const S3Client& s3,
+                         ThreadPool& pool,
+                         std::counting_semaphore<kMaxTranscodeSlots>& transcodeSem,
+                         RedisResultDispatcher& dispatcher,
+                         std::string msgId,
+                         Attrs attrs,
+                         std::stop_token stopToken) {
+  // 切入工作线程池执行后续阻塞 I/O 与子进程调用，立即释放主消费循环线程
+  try {
+    co_await scheduleOn(pool, stopToken);
+  } catch (...) {
+    co_return false;
+  }
+
   const auto itId = attrs.find("media_id");
   const auto itStage = attrs.find("staging_key");
   const auto itPurpose = attrs.find("purpose");
-  if (itId == attrs.end() || itStage == attrs.end()) return true;
+  if (itId == attrs.end() || itStage == attrs.end()) {
+    dispatcher.enqueueAck(msgId);
+    co_return true;
+  }
 
   const std::string& mediaId = itId->second;
   const std::string& stagingKey = itStage->second;
   if (!isUuidLike(mediaId) || !isSafeStagingKey(stagingKey)) {
     log::warn("dropped malformed stream job category=invalid_envelope");
-    return true;
+    dispatcher.enqueueAck(msgId);
+    co_return true;
   }
 
   const std::string purpose = (itPurpose != attrs.end() && itPurpose->second == "chat") ? "chat" : "post";
@@ -196,10 +407,9 @@ bool handleJob(sw::redis::Redis& redis,
   const std::string outPrefix = (purpose == "chat") ? "chat_videos/" : "videos/";
   const std::string objectKey = outPrefix + mediaId + ".mp4";
   const std::string posterKey = outPrefix + mediaId + "_poster.jpg";
-  const std::string resStream = resultsStream(cfg);
 
-  // 告知后端进入 processing（幂等状态展示）
-  publishResult(redis, resStream, mediaId, "processing", "", "", 0, 0, 0, 0, "", "");
+  // 告知后端进入 processing（经独立写连接串行入队，绝不跨线程共享 Redis 连接）
+  dispatcher.enqueueResult(ResultPayload{.mediaId = mediaId, .status = "processing"});
 
   const std::filesystem::path jobRoot = std::filesystem::path{cfg.workDir} / mediaId;
   TempDir tempDir{jobRoot};
@@ -208,37 +418,41 @@ bool handleJob(sw::redis::Redis& redis,
   const std::filesystem::path posterPath = tempDir.path() / "poster.jpg";
 
   auto failJob = [&](const std::string& code, const std::string& reason) {
-    publishResult(redis, resStream, mediaId, "failed", "", "", 0, 0, 0, 0, code, reason);
+    // 终态结果与 XACK 绑定为同一 Command：若 XADD 失败则绝不执行 XACK，防任务永久滞留 processing
+    dispatcher.enqueueResultAndAck(
+        ResultPayload{.mediaId = mediaId, .status = "failed", .errorCode = code, .errorReason = reason}, msgId);
     (void)s3.deleteObject(stagingKey);
   };
 
-  // 1. 流式下载 staging 视频（硬上限 jobMaxBytes）
-  const auto dl = s3.downloadToFile(stagingKey, rawPath, jobMaxBytes);
+  if (stopToken.stop_requested()) co_return false;
+
+  // 1. 流式下载 staging 视频（硬上限 jobMaxBytes，不占用重度转码信号量，支持 stopToken 即时中断）
+  const auto dl = s3.downloadToFile(stagingKey, rawPath, jobMaxBytes, stopToken);
+  if (stopToken.stop_requested()) co_return false;
   if (!dl.ok) {
     failJob(dl.httpStatus == 404 ? "not_found" : "invalid_input",
             dl.errorReason.empty() ? "视频还没上传完，请重试" : dl.errorReason);
-    return true;
+    co_return true;
   }
 
   // 2. 单次 ffprobe 探测原片全部音视频轨、编码、像素格式、旋转与时长
   const auto probeArgs = buildFfprobeArgs(rawPath.string());
   const auto probeRes = runProcess(probeArgs, 30s, stopToken);
-  if (probeRes.cancelled) return false;
+  if (probeRes.cancelled) co_return false;
   if (probeRes.timedOut || probeRes.exitCode != 0) {
     failJob("invalid_input", "视频无法识别或已损坏，换一段试试");
-    return true;
+    co_return true;
   }
-  // 原片允许容器无时长（MediaRecorder WebM），真实时长交给转码成品复核
   const auto probeInfo = parseFfprobeJson(probeRes.output, cfg.maxDurationMs, true);
   if (!probeInfo) {
     failJob("invalid_input", "视频时长或尺寸超出限制（最长 60 分钟）");
-    return true;
+    co_return true;
   }
 
-  // 3. 智能两级流水线：
-  //    - 快速通道（Fast Remux）：原片已是浏览器全端兼容的 H.264 8-bit yuv420p (<=1080p) 时，
-  //      零重编码剥离元数据 + faststart，耗时从数十秒/数十分钟降至毫秒~数秒；若封装异常自动回退转码；
-  //    - 通用转码（Transcode）：覆盖 HEVC/HDR/VP9/AV1/AVI/WMV/FLV/3GP/ProRes/4K 等全部系统格式。
+  // 3. 快慢通道隔离两级流水线：
+  //    - 快通道（Fast Remux）：零重编码，不占用 transcodeSem 信号量，即使有长视频正在软编也能秒级完成；
+  //    - 慢通道（Transcode）：仅在真正调用 libx264 软编阶段占用 transcodeSem（GS_VID_MAX_TRANSCODE），
+  //      严控 CPU 峰值同时不阻塞其他协程的 S3 传输、Remux 与流式 MP4 隐私审计。
   std::optional<ProbeInfo> outInfo;
   bool usedFastRemux = false;
 
@@ -246,10 +460,10 @@ bool handleJob(sw::redis::Redis& redis,
     const auto remuxArgs = buildRemuxArgs(rawPath.string(), outPath.string(), *probeInfo, cfg.maxDurationMs);
     const int remuxTimeoutSec = std::min(cfg.timeoutSec, 300);
     const auto remuxRes = runProcess(remuxArgs, std::chrono::seconds(remuxTimeoutSec), stopToken);
-    if (remuxRes.cancelled) return false;
+    if (remuxRes.cancelled) co_return false;
     if (!remuxRes.timedOut && remuxRes.exitCode == 0) {
       const auto remuxProbeRes = runProcess(buildFfprobeArgs(outPath.string()), 20s, stopToken);
-      if (remuxProbeRes.cancelled) return false;
+      if (remuxProbeRes.cancelled) co_return false;
       const auto remuxInfo = (!remuxProbeRes.timedOut && remuxProbeRes.exitCode == 0)
                                  ? parseFfprobeJson(remuxProbeRes.output, cfg.maxDurationMs)
                                  : std::nullopt;
@@ -274,59 +488,63 @@ bool handleJob(sw::redis::Redis& redis,
   }
 
   if (!usedFastRemux) {
-    const auto transcodeArgs = buildTranscodeArgs(rawPath.string(), outPath.string(), cfg.ffmpegThreads,
-                                                  cfg.maxDurationMs, probeInfo->videoStreamIndex,
-                                                  probeInfo->audioStreamIndex);
-    const auto transRes = runProcess(transcodeArgs, std::chrono::seconds(cfg.timeoutSec), stopToken);
-    if (transRes.cancelled) return false;
+    ProcessResult transRes;
+    {
+      // 仅在重度 libx264 转码期间持有转码信号量；支持 stopToken 可中断等待，离开作用域即刻归还槽位
+      auto transcodePermit = acquireSemaphoreInterruptible(transcodeSem, stopToken, 50ms);
+      if (!transcodePermit) co_return false;
+      const auto transcodeArgs = buildTranscodeArgs(rawPath.string(), outPath.string(), cfg.ffmpegThreads,
+                                                    cfg.maxDurationMs, probeInfo->videoStreamIndex,
+                                                    probeInfo->audioStreamIndex);
+      transRes = runProcess(transcodeArgs, std::chrono::seconds(cfg.timeoutSec), stopToken);
+    }
+    if (transRes.cancelled) co_return false;
     if (transRes.timedOut || transRes.exitCode != 0) {
       failJob("invalid_input", "视频处理超时或格式不支持，换一段再试");
-      return true;
+      co_return true;
     }
 
     // 4. 探测成品 MP4 的真实输出宽高与时长（缩放后尺寸以成品为准）
     const auto outProbeRes = runProcess(buildFfprobeArgs(outPath.string()), 20s, stopToken);
-    if (outProbeRes.cancelled) return false;
+    if (outProbeRes.cancelled) co_return false;
     outInfo = (!outProbeRes.timedOut && outProbeRes.exitCode == 0)
                   ? parseFfprobeJson(outProbeRes.output, cfg.maxDurationMs)
                   : std::nullopt;
     if (!outInfo) {
       failJob("internal", "视频封装异常，请重试");
-      return true;
+      co_return true;
     }
-    // 原片时长未知时，ffmpeg 的 -t 上限可能已把超长视频静默截断：
-    // 成品时长贴近上限即说明原片大概率超过 60 分钟，按超长拒收，绝不把截断片段当成完整视频发布。
     if (probeInfo->durationMs == 0 && outInfo->durationMs >= cfg.maxDurationMs - 200) {
       failJob("invalid_input", "视频时长或尺寸超出限制（最长 60 分钟）");
-      return true;
+      co_return true;
     }
 
     // 5. O(1) 内存流式原地中和残留元数据盒并执行 ISO-BMFF 复检（严防 512m 容器读入大视频 OOM）
     const auto neutRes = neutralizeMp4MetadataFile(outPath);
     if (!neutRes.ok) {
       failJob("internal", "清洗转码视频失败");
-      return true;
+      co_return true;
     }
     const auto scan = scanMp4PrivacyFile(outPath);
     if (!scan.clean()) {
       log::warn("mp4 privacy scan rejected output");
       failJob("invalid_input", "视频包含无法清除的定位元数据，换一段再试");
-      return true;
+      co_return true;
     }
   }
 
-  // 6. 从已清洗的成品 MP4 抽封面帧（避免原片带 GPS 信息漏进图片）；指定时刻抽帧失败时自动兜底回退 0ms
+  // 6. 从已清洗的成品 MP4 抽封面帧（指定时刻失败自动回退 0ms）
   const std::int64_t safePosterMs =
       std::clamp<std::int64_t>(posterMs, 0, std::max<std::int64_t>(0, outInfo->durationMs - 100));
   auto posterRes = runProcess(buildPosterArgs(outPath.string(), posterPath.string(), safePosterMs), 20s, stopToken);
-  if (posterRes.cancelled) return false;
+  if (posterRes.cancelled) co_return false;
   if ((posterRes.timedOut || posterRes.exitCode != 0) && safePosterMs > 0) {
     posterRes = runProcess(buildPosterArgs(outPath.string(), posterPath.string(), 0), 20s, stopToken);
-    if (posterRes.cancelled) return false;
+    if (posterRes.cancelled) co_return false;
   }
   if (posterRes.timedOut || posterRes.exitCode != 0) {
     failJob("internal", "视频封面截取失败，请重试");
-    return true;
+    co_return true;
   }
 
   // 6.5 校验成品体积未超 PostgreSQL media_videos.byte_size (int32) 上限，防结果消费者入库 22003 死循环
@@ -336,37 +554,57 @@ bool handleJob(sw::redis::Redis& redis,
     if (szEc || outBytes == 0 ||
         outBytes > static_cast<std::uintmax_t>(std::numeric_limits<std::int32_t>::max())) {
       failJob("invalid_input", "转码后视频体积过大，请缩短时长或压缩后再试");
-      return true;
+      co_return true;
     }
   }
 
-  // 7. 并行上传成品 MP4 与封面图（子线程内捕获全部异常防 std::terminate），再清理 staging 原片并发布 ready 结果
+  // 7. 协程 whenAll + scheduleOn(pool) 并发上传成品 MP4 与封面图：
+  //    当前协程挂起释放所在工作线程，双子任务在线程池真正并行执行；
+  //    即便 GS_VID_WORKERS=1 也会按序安全调度绝不死锁，任一侧失败时统一回滚已上传对象。
+  S3TransferResult upVid;
   S3TransferResult upPoster;
-  {
-    std::jthread posterUploadThread([&] {
-      try {
-        upPoster = s3.uploadFromFile(posterKey, posterPath, "image/jpeg");
-      } catch (...) {
-        upPoster.ok = false;
-        upPoster.errorReason = "上传封面失败";
-      }
-    });
-    // 主线程同步上传成品视频，退出作用域自动 join 封面上传线程
-    const auto upVid = s3.uploadFromFile(objectKey, outPath, "video/mp4");
-    posterUploadThread.join();
-    if (!upVid.ok || !upPoster.ok) {
-      if (upVid.ok) (void)s3.deleteObject(objectKey);
-      if (upPoster.ok) (void)s3.deleteObject(posterKey);
-      failJob("internal", "上传转码结果失败，请重试");
-      return true;
+  try {
+    auto [vRes, pRes] = co_await whenAll(
+        uploadFileOnPool(pool, s3, objectKey, outPath, "video/mp4", stopToken),
+        uploadFileOnPool(pool, s3, posterKey, posterPath, "image/jpeg", stopToken));
+    upVid = std::move(vRes);
+    upPoster = std::move(pRes);
+  } catch (...) {
+    // 无论取消还是单侧异常，无条件清理双对象键（deleteObject 已将 404 视为成功），杜绝 S3 孤儿文件
+    (void)s3.deleteObject(objectKey);
+    (void)s3.deleteObject(posterKey);
+    if (stopToken.stop_requested()) {
+      co_return false;
     }
-    (void)s3.deleteObject(stagingKey);
-    publishResult(redis, resStream, mediaId, "ready", objectKey, posterKey, outInfo->width, outInfo->height,
-                  outInfo->durationMs, upVid.byteSize, "", "");
-    log::info(std::string{"video ready mode="} + (usedFastRemux ? "remux" : "transcode") +
-              " duration_ms=" + std::to_string(outInfo->durationMs) + " bytes=" + std::to_string(upVid.byteSize));
+    failJob("internal", "上传转码结果失败，请重试");
+    co_return true;
   }
-  return true;
+
+  if (!upVid.ok || !upPoster.ok) {
+    if (upVid.ok) (void)s3.deleteObject(objectKey);
+    if (upPoster.ok) (void)s3.deleteObject(posterKey);
+    if (stopToken.stop_requested()) co_return false;
+    failJob("internal", "上传转码结果失败，请重试");
+    co_return true;
+  }
+
+  (void)s3.deleteObject(stagingKey);
+  // 终态 ready 与 XACK 原子绑定在同一 Command 中，确保「先落结果再 ACK」
+  dispatcher.enqueueResultAndAck(
+      ResultPayload{
+          .mediaId = mediaId,
+          .status = "ready",
+          .objectKey = objectKey,
+          .posterKey = posterKey,
+          .width = outInfo->width,
+          .height = outInfo->height,
+          .durationMs = outInfo->durationMs,
+          .byteSize = upVid.byteSize,
+      },
+      msgId);
+  log::info(std::string{"video ready mode="} + (usedFastRemux ? "remux" : "transcode") +
+            " duration_ms=" + std::to_string(outInfo->durationMs) + " bytes=" + std::to_string(upVid.byteSize));
+  co_return true;
 }
 
 }  // namespace
@@ -387,11 +625,31 @@ int VideoWorker::run(std::stop_token stopToken) {
   const S3Client s3{cfg_};
   const std::string jobs = jobsStream(cfg_);
   const std::string hbKey = heartbeatKey(cfg_);
-  // 悬挂任务接管阈值覆盖「下载 600s + remux 回退 300s + 转码 timeoutSec + 上传 600s」，防多副本过早 XAUTOCLAIM 竞态
-  const long long claimIdleMs =
-      std::max<long long>(180'000, static_cast<long long>(cfg_.timeoutSec + 1500) * 1000LL);
+  const int workerSlots = std::clamp(cfg_.workerThreads, 1, static_cast<int>(kMaxWorkerSlots));
+  const int transcodeSlots = std::clamp(cfg_.maxTranscode, 1, static_cast<int>(kMaxTranscodeSlots));
+  // 悬挂任务接管阈值覆盖「下载 600s + remux 回退 300s + transcodeSem 排队倍率 × timeoutSec + 上传 600s」，
+  // 防止 GS_VID_WORKERS > GS_VID_MAX_TRANSCODE 时排队等待转码信号量的慢任务被过早 XAUTOCLAIM。
+  const long long transcodeQueueFactor = std::max(1, (workerSlots + transcodeSlots - 1) / transcodeSlots);
+  const long long claimIdleMs = std::max<long long>(
+      180'000, (static_cast<long long>(cfg_.timeoutSec) * transcodeQueueFactor + 1500LL) * 1000LL);
 
-  // 独立心跳线程（std::jthread + stop_token）：复用长连接每 10 秒刷新心跳键，零敏感日志
+  // 核心并发基础设施（声明顺序严格对应析构逆序：最后声明的 pool 最先析构并 join 全部工作线程，
+  // 随后才依次销毁被协程/回调引用的 tracker、信号量与 dispatcher，正常退出与异常栈展开均零 UAF）：
+  //   1. dispatcher（独立 Redis 写连接）
+  //   2. inFlightSem（控制最多拉取 workerSlots 个在途任务，防未开始任务滞留 PEL 或撑爆 /tmp）
+  //   3. transcodeSem（独立限制重度 libx264 软编并发数；默认 2 workers + 1 transcode 保障 1 慢 + 1 快无阻塞并发）
+  //   4. tracker（精准记录在途 msgId 与优雅停机汇合）
+  //   5. pool（有界线程池，队列容量 = workerSlots * 16 确保内部 whenAll 子协程永不阻塞死锁）
+  RedisResultDispatcher dispatcher{cfg_};
+  std::counting_semaphore<kMaxWorkerSlots> inFlightSem{workerSlots};
+  std::counting_semaphore<kMaxTranscodeSlots> transcodeSem{transcodeSlots};
+  ActiveJobTracker tracker;
+  ThreadPool pool{static_cast<std::size_t>(workerSlots), static_cast<std::size_t>(workerSlots) * 16};
+
+  log::info("video worker concurrency ready workers=" + std::to_string(workerSlots) +
+            " max_transcode=" + std::to_string(transcodeSlots));
+
+  // 独立心跳线程（独占 Redis 连接）：每 10 秒刷新心跳键，零敏感日志
   std::jthread hbThread([this, &hbKey](std::stop_token st) {
     while (!st.stop_requested()) {
       try {
@@ -417,7 +675,7 @@ int VideoWorker::run(std::stop_token stopToken) {
   std::unordered_map<std::string, int> localAttempts;
   auto backoff = 500ms;
 
-  // 外层连接恢复循环：正常空闲时复用同一条 Redis 长连接消费 Stream，避免每 3s 重建连接与 TIME_WAIT 堆积
+  // 主消费循环（独占一条 Redis 读连接）：先拿 inFlightSem 槽位再拉流，天然背压防 PEL 与 /tmp 堆积
   while (!stopToken.stop_requested()) {
     try {
       auto redis = makeRedisClient(cfg_.redisUrl, 5000ms);
@@ -425,6 +683,13 @@ int VideoWorker::run(std::stop_token stopToken) {
       backoff = 500ms;
 
       while (!stopToken.stop_requested()) {
+        // 清理已完成任务的本地重试计数缓存（仅在主消费线程操作 localAttempts，零数据竞争）
+        tracker.drainCompleted(localAttempts);
+
+        // 0. 必须先获取在途任务槽位（上限 = GS_VID_WORKERS），所有槽位满时在此优雅等待，不提前拉空 Redis Stream
+        auto inFlightPermit = acquireSemaphoreInterruptible(inFlightSem, stopToken, 100ms);
+        if (!inFlightPermit) break;
+
         std::vector<StreamEntry> entries;
         bool fromAutoclaim = false;
 
@@ -459,49 +724,81 @@ int VideoWorker::run(std::stop_token stopToken) {
           // 空流或 NOGROUP 交给下方 xreadgroup 统一处理
         }
 
-        // 2. 无悬挂任务时，阻塞读取新任务（BLOCK 2000ms 兼顾即时性与停机响应速度）
+        // 2. 无悬挂任务时，阻塞读取 1 条新任务（BLOCK 1000ms 兼顾即时性与停机响应速度）
         if (entries.empty()) {
           std::unordered_map<std::string, std::vector<StreamEntry>> readRes;
-          redis.xreadgroup(cfg_.groupName, cfg_.consumerName, jobs, ">", 2000ms, 1,
+          redis.xreadgroup(cfg_.groupName, cfg_.consumerName, jobs, ">", 1000ms, 1,
                            std::inserter(readRes, readRes.end()));
           if (auto it = readRes.find(jobs); it != readRes.end()) {
             entries = std::move(it->second);
           }
         }
 
-        // 3. 严格单并发串行处理并 ACK，防止 2C2G 节点同时拉起多个 ffmpeg 打满 CPU/内存
-        for (const auto& [msgId, attrsOpt] : entries) {
-          if (stopToken.stop_requested()) break;
-          if (!attrsOpt.has_value()) {
-            redis.xack(jobs, cfg_.groupName, msgId);
-            continue;
-          }
+        if (entries.empty()) {
+          continue;  // RAII 自动归还 inFlightPermit
+        }
 
-          if (localAttempts.size() >= kMaxLocalAttemptCache) localAttempts.clear();
-          const int pelCount = fromAutoclaim ? queryDeliveryCount(redis, jobs, cfg_.groupName, msgId) : 1;
-          const int count = std::max(++localAttempts[msgId], pelCount);
+        auto& [msgId, attrsOpt] = entries.front();
+        if (stopToken.stop_requested()) break;
+        if (!attrsOpt.has_value()) {
+          dispatcher.enqueueAck(msgId);
+          continue;
+        }
 
-          if (count > kMaxJobAttempts) {
-            if (const auto itId = attrsOpt->find("media_id");
-                itId != attrsOpt->end() && isUuidLike(itId->second)) {
-              publishResult(redis, resultsStream(cfg_), itId->second, "failed", "", "", 0, 0, 0, 0, "internal",
-                            "视频处理多次失败，请换一段试试");
-            }
-            if (const auto itStage = attrsOpt->find("staging_key");
-                itStage != attrsOpt->end() && isSafeStagingKey(itStage->second)) {
-              (void)s3.deleteObject(itStage->second);
-            }
-            redis.xack(jobs, cfg_.groupName, msgId);
-            localAttempts.erase(msgId);
-            log::warn("poison video job dropped after max attempts");
-            continue;
-          }
+        if (tracker.isActive(msgId)) {
+          continue;  // 该消息已在途，避免误累加 localAttempts 或重复派发（RAII 归还 inFlightPermit）
+        }
 
-          const bool completed = handleJob(redis, cfg_, s3, *attrsOpt, stopToken);
-          if (completed) {
-            redis.xack(jobs, cfg_.groupName, msgId);
-            localAttempts.erase(msgId);
+        if (localAttempts.size() >= kMaxLocalAttemptCache) localAttempts.clear();
+        const int pelCount = fromAutoclaim ? queryDeliveryCount(redis, jobs, cfg_.groupName, msgId) : 1;
+        const int count = std::max(++localAttempts[msgId], pelCount);
+
+        if (count > kMaxJobAttempts) {
+          if (const auto itId = attrsOpt->find("media_id");
+              itId != attrsOpt->end() && isUuidLike(itId->second)) {
+            dispatcher.enqueueResultAndAck(
+                ResultPayload{
+                    .mediaId = itId->second,
+                    .status = "failed",
+                    .errorCode = "internal",
+                    .errorReason = "视频处理多次失败，请换一段试试",
+                },
+                msgId);
+          } else {
+            dispatcher.enqueueAck(msgId);
           }
+          if (const auto itStage = attrsOpt->find("staging_key");
+              itStage != attrsOpt->end() && isSafeStagingKey(itStage->second)) {
+            (void)s3.deleteObject(itStage->second);
+          }
+          localAttempts.erase(msgId);
+          log::warn("poison video job dropped after max attempts");
+          continue;
+        }
+
+        if (!tracker.tryRegister(msgId)) {
+          continue;  // 该消息已在途，不重复派发（RAII 归还 inFlightPermit）
+        }
+
+        // 将 inFlightPermit 移交给异步协程完成回调：任务彻底结束且帧已销毁后才释放槽位；
+        // 若协程帧或 shared_ptr 分配失败抛异常，catch 回滚 tracker.markDone 防止停机 waitAllDone 死锁。
+        try {
+          auto permitHolder = std::make_shared<ScopedSemaphorePermit<kMaxWorkerSlots>>(std::move(inFlightPermit));
+          std::string coroMsgId = msgId;
+          std::string callbackMsgId = msgId;
+          Attrs movedAttrs = std::move(*attrsOpt);
+
+          spawnTask(
+              handleJobCoro(cfg_, s3, pool, transcodeSem, dispatcher, std::move(coroMsgId), std::move(movedAttrs),
+                            stopToken),
+              [&tracker, capturedMsgId = std::move(callbackMsgId),
+               permitHolder = std::move(permitHolder)](bool completed) {
+                tracker.markDone(capturedMsgId, completed);
+                permitHolder->release();
+              });
+        } catch (...) {
+          tracker.markDone(msgId, false);
+          throw;
         }
       }
     } catch (const sw::redis::ReplyError& e) {
@@ -525,6 +822,10 @@ int VideoWorker::run(std::stop_token stopToken) {
     }
   }
 
+  // 严格逆序优雅停机：等待全部在途协程收尾并销毁帧 -> 排空并汇合线程池 -> 冲刷 Redis 结果与 ACK -> 停止心跳
+  tracker.waitAllDone();
+  pool.shutdown();
+  dispatcher.drainAndStop();
   hbThread.request_stop();
   if (hbThread.joinable()) hbThread.join();
   return 0;

@@ -18,6 +18,11 @@ struct WorkerConfig {
   // V1.3-2：本机 RustFS/R2 用 path-style (true)；阿里云 OSS / 腾讯云 COS 用 virtual-hosted style (false)
   bool s3ForcePathStyle = true;
   std::string workDir = "/tmp/gs-vid";
+  // 工作线程池大小（GS_VID_WORKERS，默认 2，范围 1..8），同步决定主循环 in-flight 并发上限
+  int workerThreads = 2;
+  // 重度 CPU 软编（libx264）独立信号量上限（GS_VID_MAX_TRANSCODE，默认 1，范围 1..4），
+  // 隔离快通道（Remux/S3/隐私扫描）与慢通道（软件转码），消除长视频阻塞短视频的队头阻塞
+  int maxTranscode = 1;
   // 默认 2 线程兼顾 2C 服务器负载与转码提速；可通过 GS_VID_FFMPEG_THREADS 在 1..16 间调优
   int ffmpegThreads = 2;
   // 配合 60 分钟视频放宽默认体积上限至 1 GiB（仍受 PG media_videos.byte_size 32 位 int 上限约束）

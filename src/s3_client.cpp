@@ -54,6 +54,21 @@ std::size_t readFileCallback(char* buffer, std::size_t size, std::size_t nitems,
   return std::fread(buffer, 1, size * nitems, fp);
 }
 
+// libcurl 进度回调：收到 stop_token 停机信号时立即返回非零中止大文件传输，防停机超 stop_grace_period
+int curlStopProgressCallback(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+  const auto* st = static_cast<const std::stop_token*>(clientp);
+  return (st && st->stop_requested()) ? 1 : 0;
+}
+
+// Linux 多线程 fork() 并发场景必须使用 O_CLOEXEC（"e" 标志），防临时文件 fd 被 ffmpeg 子进程意外继承
+#ifdef __linux__
+constexpr const char* kWriteBinaryMode = "wbe";
+constexpr const char* kReadBinaryMode = "rbe";
+#else
+constexpr const char* kWriteBinaryMode = "wb";
+constexpr const char* kReadBinaryMode = "rb";
+#endif
+
 curl_slist* appendSignedHeaders(const SignedHeaders& signedHdrs) {
   curl_slist* list = nullptr;
   for (const auto& [k, v] : signedHdrs.headers) {
@@ -69,7 +84,8 @@ S3Client::S3Client(WorkerConfig cfg) : cfg_{std::move(cfg)} {}
 
 S3TransferResult S3Client::downloadToFile(std::string_view key,
                                           const std::filesystem::path& dest,
-                                          std::int64_t maxBytes) const {
+                                          std::int64_t maxBytes,
+                                          std::stop_token stopToken) const {
   S3TransferResult out;
   UniqueCurl curl{curl_easy_init()};
   if (!curl) {
@@ -77,7 +93,7 @@ S3TransferResult S3Client::downloadToFile(std::string_view key,
     return out;
   }
 
-  UniqueFile fp{std::fopen(dest.c_str(), "wb")};
+  UniqueFile fp{std::fopen(dest.c_str(), kWriteBinaryMode)};
   if (!fp) {
     out.errorReason = "无法创建临时视频文件";
     return out;
@@ -110,6 +126,11 @@ S3TransferResult S3Client::downloadToFile(std::string_view key,
   curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 600L);
   curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1024L);
   curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 30L);
+  if (stopToken.stop_possible()) {
+    curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, curlStopProgressCallback);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &stopToken);
+  }
 
   const CURLcode rc = curl_easy_perform(curl.get());
   curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &out.httpStatus);
@@ -136,7 +157,8 @@ S3TransferResult S3Client::downloadToFile(std::string_view key,
 
 S3TransferResult S3Client::uploadFromFile(std::string_view key,
                                           const std::filesystem::path& src,
-                                          std::string_view contentType) const {
+                                          std::string_view contentType,
+                                          std::stop_token stopToken) const {
   S3TransferResult out;
   std::error_code ec;
   const auto fileSize = static_cast<std::int64_t>(std::filesystem::file_size(src, ec));
@@ -150,7 +172,7 @@ S3TransferResult S3Client::uploadFromFile(std::string_view key,
     out.errorReason = "无法初始化网络客户端";
     return out;
   }
-  UniqueFile fp{std::fopen(src.c_str(), "rb")};
+  UniqueFile fp{std::fopen(src.c_str(), kReadBinaryMode)};
   if (!fp) {
     out.errorReason = "无法读取成品文件";
     return out;
@@ -183,6 +205,11 @@ S3TransferResult S3Client::uploadFromFile(std::string_view key,
   curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 600L);
   curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1024L);
   curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 30L);
+  if (stopToken.stop_possible()) {
+    curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, curlStopProgressCallback);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &stopToken);
+  }
 
   const CURLcode rc = curl_easy_perform(curl.get());
   curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &out.httpStatus);

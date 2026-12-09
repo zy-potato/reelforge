@@ -1,3 +1,7 @@
+// 【测试导读】config_test：环境变量解析 loadConfigFromEnv / parseIoMode 与键名派生（src/config.cpp）。
+// 覆盖：合法值生效、越界值回退默认、endpoint 末尾斜杠去除、布尔解析、Redis 键名、GS_VID_IO_MODE 各种取值（含平台差异）。
+// 怎么跑：本机 cmake -S server/video-worker -B build -DGS_BUILD_WORKER=OFF && cmake --build build && ctest --test-dir build -R config_test。
+// 注意：测试会修改本进程环境变量（setenv），各断言之间有先后依赖，按顺序阅读。
 #include <cstdio>
 #include <cstdlib>
 
@@ -42,6 +46,7 @@ int main() {
   CHECK(gs::vid::resultsStream(cfg) == "gs:vid:unit:results");
 
   // VW-1：GS_VID_IO_MODE 默认值（未设置）、合法值、非法值与大小写敏感
+  // cfg 是在未设置 GS_VID_IO_MODE 时加载的，因此应为平台默认值；大小写敏感（"BLOCKING" 视为非法，回退默认）。
   using gs::vid::IoMode;
   CHECK(cfg.ioMode == gs::vid::kDefaultIoMode);
 #ifdef __linux__

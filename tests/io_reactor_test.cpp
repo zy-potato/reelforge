@@ -1,4 +1,8 @@
 // VW-1 IoReactor 单测（仅 Linux）：唤醒线程、超时精度、取消、就绪/取消/超时三方竞态、停机与协程提前销毁。
+// 【测试导读】覆盖 IoReactor（src/io_reactor.*）的：就绪唤醒与恢复线程、双 fd 与注销、超时精度、更早 deadline 打断长睡、
+// stop_token 取消（挂起中/挂起前）、注册失败、三方竞态压测（每轮恰好恢复一次）、Reactor/线程池停机、协程挂起中被销毁。
+// 怎么跑：仅 Linux 编译（epoll），在容器的 build/asan 阶段由 ctest 自动执行；也可 ctest --test-dir <build> -R io_reactor_test。
+// 测试协程直接 co_await reactor.waitReadable(...)，用 Outcome 记录结果、恢复所在线程、恢复次数与帧销毁次数。
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -37,6 +41,7 @@ using Clock = std::chrono::steady_clock;
 namespace {
 
 // 立即开始、结束时自毁帧的测试协程
+// Fire：最简单的「发射后不管」协程类型：initial_suspend 不挂起（调用即开始执行），final_suspend 不挂起（结束时帧自动销毁）。
 struct Fire {
   struct promise_type {
     Fire get_return_object() noexcept { return {}; }
@@ -48,6 +53,7 @@ struct Fire {
 };
 
 // 结束时保持挂起、由测试显式 destroy 的协程（用于「挂起中被提前销毁」）
+// Owned：结束时保持挂起、由测试持有句柄的协程类型，用于测试「挂起中被外部 destroy」。
 struct Owned {
   struct promise_type {
     Owned get_return_object() noexcept { return Owned{std::coroutine_handle<promise_type>::from_promise(*this)}; }
@@ -59,6 +65,7 @@ struct Owned {
   std::coroutine_handle<promise_type> h;
 };
 
+// Outcome：一次等待的观测结果；done 信号量在协程恢复后 release，供测试线程等待。
 struct Outcome {
   IoWaitResult result{};
   std::thread::id thread{};
@@ -67,11 +74,13 @@ struct Outcome {
   std::counting_semaphore<1024> done{0};
 };
 
+// FrameGuard：放在协程帧里的局部对象，析构即说明帧已销毁，用于检测「帧恰好销毁一次」。
 struct FrameGuard {
   Outcome* out;
   ~FrameGuard() { out->destroyed.fetch_add(1); }
 };
 
+// waitOp：等待指定 fd/deadline/stop_token，恢复后把结果写入 out。fds 按值传入（避免协程挂起后引用悬空）。
 Fire waitOp(IoReactor& reactor, ThreadPool& pool, std::vector<int> fds, std::optional<Clock::time_point> deadline,
             std::stop_token st, Outcome* out) {
   FrameGuard guard{out};
@@ -82,6 +91,7 @@ Fire waitOp(IoReactor& reactor, ThreadPool& pool, std::vector<int> fds, std::opt
   out->done.release();
 }
 
+// waitOwned：只等一个 fd、无超时，返回可被外部 destroy 的句柄。
 Owned waitOwned(IoReactor& reactor, ThreadPool& pool, int fd, Outcome* out) {
   FrameGuard guard{out};
   const IoWaitResult r = co_await reactor.waitReadable(pool, std::span<const int>{&fd, 1}, std::nullopt);
@@ -90,6 +100,7 @@ Owned waitOwned(IoReactor& reactor, ThreadPool& pool, int fd, Outcome* out) {
   out->done.release();
 }
 
+// Pipe：一个非阻塞管道；write1 写 1 字节让读端变为可读。
 struct Pipe {
   UniqueFd r;
   UniqueFd w;
@@ -104,6 +115,7 @@ struct Pipe {
 };
 
 // 等待协程恢复并且帧已销毁（FrameGuard 析构发生在 done.release() 之后，Outcome 出作用域前必须落定）
+// finished：等待协程恢复（done）并等帧析构完成；超时返回 false。
 bool finished(Outcome& o, std::chrono::milliseconds limit = 2s) {
   if (!o.done.try_acquire_for(limit)) return false;
   for (int spin = 0; spin < 20000 && o.destroyed.load() == 0; ++spin) std::this_thread::sleep_for(50us);
@@ -118,6 +130,7 @@ long long msSince(Clock::time_point t0) {
 
 int main() {
   // 1. 管道写入后被唤醒，且恢复在线程池线程（≠ Reactor 线程、≠ 调用线程）
+  // 写入前 30ms 内不应被恢复；写入后应在线程池线程（既不是 Reactor 线程也不是测试主线程）上恢复。
   {
     ThreadPool pool{2};
     IoReactor reactor;
@@ -231,6 +244,8 @@ int main() {
   }
 
   // 7. 就绪 / 取消 / 超时三方竞态压测：每轮恰好恢复一次、帧恰好销毁一次（ASan 下零双重 resume、零泄漏）
+  // 每轮同时制造三种唤醒源：管道写入、另一个线程 request_stop、极短 deadline（每 3 轮一次），并用自旋抖动错开时机。
+  // 无论谁赢，都必须恰好恢复 1 次、帧恰好销毁 1 次；ASan 下若出现双重恢复会直接报错。
   {
     constexpr int kIterations = 10'000;
     ThreadPool pool{2};

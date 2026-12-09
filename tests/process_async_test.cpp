@@ -1,4 +1,9 @@
 // VW-1 runProcessAsync 单测（仅 Linux）：与同步 runProcess 语义对齐 + 核心指标（1 线程池并发 8 个子进程）。
+// 【测试导读】协程版子进程执行器 runProcessAsync（src/process.cpp）的测试，仅 Linux。
+// 覆盖：输出与退出码、输出截断、非零退出/被信号杀/exec 失败、超时整组清理（含孙进程）、SIGTERM 被忽略时 2 秒后 SIGKILL、
+// 孙进程占管道、stop_token 取消、Reactor 停机时的清理；全部场景分别在「pidfd 模式」与「无 pidfd 降级模式」各跑一遍；
+// 最后测核心指标：1 个线程的池并发 8 个子进程，reactor 模式约 0.3 秒、blocking 模式约 2.4 秒。
+// 怎么跑：容器的 build/asan 阶段由 ctest 自动执行；或 ctest --test-dir <build> -R process_async_test。
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -37,6 +42,7 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
+// runAsync：用 syncWait 在测试主线程上同步等待协程版结果，便于逐条断言。
 ProcessResult runAsync(IoReactor& reactor, ThreadPool& pool, std::vector<std::string> argv,
                        std::chrono::milliseconds timeout, std::stop_token st = {},
                        std::size_t maxOut = 64 * 1024) {
@@ -47,6 +53,7 @@ long long msSince(Clock::time_point t0) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
 }
 
+// noZombies：waitpid(-1, WNOHANG) 返回 -1 且 errno==ECHILD 说明本进程已没有任何未回收的子进程。
 bool noZombies() {
   errno = 0;
   return ::waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD;
@@ -62,6 +69,7 @@ bool processGone(pid_t pid) {
   return rp != std::string::npos && rp + 2 < line.size() && line[rp + 2] == 'Z';
 }
 
+// sleeperJob：核心指标用的任务，按模式执行一个 sleep 子进程。
 Task<bool> sleeperJob(ThreadPool& pool, IoReactor* reactor, std::string seconds) {
   co_await gs::vid::scheduleOn(pool);
   std::vector<std::string> argv{"/bin/sleep", std::move(seconds)};
@@ -95,6 +103,7 @@ long long concurrentSleeps(bool useReactor, std::size_t threads, int jobs, const
   return ok.load() == jobs ? elapsed : -1;
 }
 
+// runAll：在指定 pidfd 模式下跑场景 1–8，任一失败返回 1。
 int runAll(bool pidfdDisabled) {
   gs::vid::detail::setPidfdDisabledForTesting(pidfdDisabled);
   const char* tag = pidfdDisabled ? "fallback" : "pidfd";
@@ -130,6 +139,7 @@ int runAll(bool pidfdDisabled) {
   }
 
   // 4. 超时整组清理：sh 带后台孙进程，超时后 SIGTERM 整组；孙进程也被清掉，父进程零僵尸
+  // sh 把后台 sleep 的 pid 写进文件后 wait；超时后整组 SIGTERM，断言孙进程也消失了（或只剩僵尸待 init 回收）。
   {
     const auto pidFile = std::string{"/tmp/vw1-grandchild-"} + tag + ".pid";
     const auto t0 = Clock::now();
@@ -192,6 +202,7 @@ int runAll(bool pidfdDisabled) {
   }
 
   // 8. Reactor 停机时有在跑的子进程：以 Cancelled 恢复并只做清理（整组 SIGKILL + waitpid），零僵尸
+  // runner 线程同步等待一个 30 秒的子进程；150ms 后停 Reactor，协程应以 Cancelled 恢复并 SIGKILL 子进程，1 秒内返回。
   {
     ThreadPool localPool{1};
     std::optional<IoReactor> localReactor;
@@ -220,6 +231,7 @@ int runAll(bool pidfdDisabled) {
 
 }  // namespace
 
+// main：忽略 SIGPIPE → 先 pidfd 模式、再降级模式各跑一遍 runAll → 跑核心指标对比。
 int main() {
   ::signal(SIGPIPE, SIG_IGN);
   if (const int rc = runAll(false); rc != 0) return rc;

@@ -1,3 +1,8 @@
+// 【测试导读】sigv4_test：SHA-256 / HMAC-SHA256 / SigV4 / S3 地址解析（src/sha256.cpp、src/sigv4.cpp）。
+// 覆盖：SHA-256 标准向量（含 7 字节一块的流式喂入）、RFC 4231 HMAC 向量（含超长密钥分支）、SigV4 Authorization 头格式、
+// path-style 与 virtual-hosted style 地址解析（默认端口剥离、大小写、路径前缀、空格与 + 的百分号编码）。
+// 怎么跑：本机 cmake -S server/video-worker -B build -DGS_BUILD_WORKER=OFF && cmake --build build && ctest --test-dir build -R sigv4_test。
+// 测试中的 accessKey/secretKey 均为本机开发用的假值，不是任何真实凭据。
 #include <cstdint>
 #include <cstdio>
 #include <span>
@@ -53,6 +58,8 @@ int main() {
     CHECK(gs::vid::toHex(mac) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
   }
 
+  // SigV4：只断言格式（Credential 范围、SignedHeaders 列表、头数量），不比对具体签名值。
+  // GET 无 content-type，因此 headers 为 x-amz-content-sha256、x-amz-date、Authorization 共 3 个。
   const auto signedHdrs = gs::vid::signAwsV4(gs::vid::SigV4Request{
       .method = "GET",
       .host = "rustfs:9000",

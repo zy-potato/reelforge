@@ -1,3 +1,7 @@
+// 【测试导读】coro_task_test：协程基础设施（src/coro_task.hpp）的行为测试。
+// 覆盖：Task 值/void 传递与嵌套、异常传播、深链对称转移不爆栈、scheduleOn 换线程与被拒、
+// whenAll 真并行与单侧异常、spawnTask 在单线程池下不自死锁、对空 Task co_await 抛 logic_error。
+// 怎么跑：本机 cmake -S server/video-worker -B build -DGS_BUILD_WORKER=OFF && cmake --build build && ctest --test-dir build -R coro_task_test（ASan 构建可同时检查协程帧泄漏/悬空）。
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -21,6 +25,9 @@ using namespace std::chrono_literals;
 
 namespace {
 
+// 以下为测试用的小协程：computeValue/nestedCompute 基本值传递；voidTask 无返回值；throwingTask 抛异常；
+// deepStep/deepChain 深链；runOnPool 返回恢复后所在线程 id；delayed* 在线程池上睡眠后返回/抛异常/置标志；
+// runParallelWhenAll/runFailingWhenAll/singleThreadSpawnedPipeline 组合 whenAll 的场景。
 gs::vid::Task<int> computeValue(int x) { co_return x + 1; }
 
 gs::vid::Task<int> nestedCompute(int x) {
@@ -100,6 +107,7 @@ gs::vid::Task<bool> singleThreadSpawnedPipeline(gs::vid::ThreadPool& pool, std::
 
 int main() {
   // 1. Task<T> 与 Task<void> 基本值传递与嵌套 co_await
+  // nestedCompute(4)：(4+1)=5 → (5+1)=6 → 6*2=12。
   CHECK(gs::vid::syncWait(nestedCompute(4)) == 12);
   {
     std::atomic<int> counter{0};
@@ -119,6 +127,7 @@ int main() {
   }
 
   // 3. 深链对称转移（20,000 次循环 co_await，验证零栈溢出）
+  // 若 final_suspend 不用对称转移而是在 await_suspend 里直接 resume，2 万层链式恢复会把调用栈撑爆。
   CHECK(gs::vid::syncWait(deepChain(20'000)) == 20'000);
 
   // 4. scheduleOn(ThreadPool&) 真实切换工作线程；停机后的线程池拒绝调度且零协程帧泄漏
@@ -139,6 +148,7 @@ int main() {
   }
 
   // 5. whenAll 真并发加速（双 90ms 任务在 2 线程池上并行完成 < 160ms）
+  // 两个 90ms 任务：串行需要 ≥180ms，并行约 90ms；阈值 160ms 证明确实并行。
   {
     gs::vid::ThreadPool pool{2, 16};
     const auto t0 = std::chrono::steady_clock::now();
@@ -150,6 +160,7 @@ int main() {
   }
 
   // 6. whenAll 一侧抛异常：等待另一侧安全完成后再销毁双协程帧并重抛，ASan/LSan 零悬空零泄漏
+  // 左侧 15ms 抛异常，右侧 70ms 后完成：断言抛出的是左侧异常，且抛出时右侧已经完成（whenAll 等两侧都结束才返回）。
   {
     gs::vid::ThreadPool pool{2, 16};
     std::atomic<bool> rightFinished{false};
@@ -164,6 +175,7 @@ int main() {
   }
 
   // 7. spawnTask + whenAll 在单线程池（GS_VID_WORKERS=1）下挂起让出线程，零自死锁且零泄漏
+  // 只有 1 个线程：父协程在 whenAll 处挂起会释放唯一线程，两个子任务依次在该线程上执行，最后由完成较晚者恢复父协程。
   {
     gs::vid::ThreadPool pool{1, 16};
     std::atomic<int> sumOut{0};

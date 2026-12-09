@@ -1,3 +1,5 @@
+// 【文件导读】SHA-256 与 HMAC-SHA256 的实现（概念见 sha256.hpp 导读）。
+// 阅读顺序：compress（单块压缩）→ Sha256Hasher::update（分块与缓冲）→ finalize（补位）→ hmacSha256。
 #include "sha256.hpp"
 
 #include <algorithm>
@@ -7,6 +9,7 @@
 namespace gs::vid {
 namespace {
 
+// kK：64 轮各自使用的轮常量（前 64 个素数立方根小数部分的前 32 位），由标准规定。
 constexpr std::array<std::uint32_t, 64> kK = {
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -17,6 +20,10 @@ constexpr std::array<std::uint32_t, 64> kK = {
     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
 
+// compress：处理一个 64 字节块，更新状态 h。
+// ① 把块按大端解析为 16 个 32 位字，并扩展为 64 个字的消息调度表 w；
+// ② 用 8 个工作变量 a..h 做 64 轮混合（std::rotr 为循环右移，C++20 <bit>）；
+// ③ 把结果加回状态。
 void compress(std::array<std::uint32_t, 8>& h, std::span<const std::uint8_t, 64> block) noexcept {
   std::array<std::uint32_t, 64> w{};
   for (std::size_t i = 0; i < 16; ++i) {
@@ -57,6 +64,7 @@ void compress(std::array<std::uint32_t, 8>& h, std::span<const std::uint8_t, 64>
 
 }  // namespace
 
+// update：① 若缓冲区有残留，先补满 64 字节并压缩；② 直接对输入中完整的 64 字节块压缩（不拷贝）；③ 剩余不足一块的数据存入缓冲区。
 void Sha256Hasher::update(std::span<const std::uint8_t> data) noexcept {
   totalBytes_ += data.size();
   std::size_t off = 0;
@@ -84,6 +92,8 @@ void Sha256Hasher::update(std::span<const std::uint8_t> data) noexcept {
   }
 }
 
+// finalize：在残留数据后追加 0x80，末尾 8 字节写入大端比特长度；残留 + 1 + 8 超过 64 字节时需要两个块。
+// 最后把 8 个状态字按大端输出为 32 字节摘要。
 Sha256Digest Sha256Hasher::finalize() noexcept {
   const std::uint64_t bitLen = totalBytes_ * 8;
   std::array<std::uint8_t, 128> tail{};
@@ -112,6 +122,7 @@ Sha256Digest sha256(std::span<const std::uint8_t> data) noexcept {
   return h.finalize();
 }
 
+// hmacSha256：按 RFC 2104 计算。密钥长于 64 字节先哈希为 32 字节，然后补零到 64 字节得到 kPad。
 Sha256Digest hmacSha256(std::span<const std::uint8_t> key,
                         std::span<const std::uint8_t> data) noexcept {
   std::array<std::uint8_t, 64> kPad{};
@@ -138,6 +149,7 @@ Sha256Digest hmacSha256(std::span<const std::uint8_t> key,
   return outer.finalize();
 }
 
+// toHex：每字节输出两个小写十六进制字符（SigV4 要求小写）。
 std::string toHex(std::span<const std::uint8_t> bytes) {
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out(bytes.size() * 2, '\0');

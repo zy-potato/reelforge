@@ -1,3 +1,8 @@
+// 【测试导读】ffmpeg_cmd_test：ffprobe JSON 解析与 ffmpeg 参数构造（src/ffmpeg_cmd.cpp）。
+// 覆盖：路径安全校验；转码/重封装参数包含全部隐私剥离选项；快速通道判定（H.264 1080p 可、HEVC/10-bit/4K 不可）；
+// 非 AAC 音频转码；跳过封面图轨与旋转换算；超长/超大浮点/音视频时长不一致拒收；无时长 WebM 的放行规则。
+// 怎么跑：本机 cmake -S server/video-worker -B build -DGS_BUILD_WORKER=OFF && cmake --build build && ctest --test-dir build -R ffmpeg_cmd_test。
+// 注意：下面的 R"(...)" 是 C++ 原始字符串字面量，里面的内容原样作为 JSON 文本，不能在其中插入注释。
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -81,6 +86,7 @@ int main() {
   CHECK(!gs::vid::canFastRemuxVideo(*uhd));
 
   // 4. 跳过 attached_pic 封面图轨道并按 Display Matrix rotation=-90 交换展示宽高
+  // 第 0 路是 500x500 的封面图（attached_pic=1），应被跳过；第 1 路 1920x1080 带 -90° 旋转，展示宽高应互换为 1080x1920。
   const auto rotWithPic = gs::vid::parseFfprobeJson(
       R"({"streams":[
         {"index":0,"codec_type":"video","codec_name":"mjpeg","width":500,"height":500,"disposition":{"attached_pic":1}},

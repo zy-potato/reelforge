@@ -1,3 +1,10 @@
+// 【文件导读】ffmpeg_cmd.hpp 的实现（职责见头文件导读）。
+// 阅读顺序：isSafeFsPath → buildFfprobeArgs → parseFfprobeJson（含 extractRotation）→ canFastRemux* → buildRemuxArgs
+// → buildTranscodeArgs → buildPosterArgs。
+// JSON 解析使用 nlohmann::json：json::parse(text, nullptr, false) 第三个参数 false 表示解析失败不抛异常，
+// 而是返回一个 is_discarded() 为 true 的值；obj.value("key", 默认值) 在键不存在时返回默认值。
+// 注意 value() 在键存在但类型不匹配时会抛 type_error；本文件不捕获，异常会逃出 handleJobCoro，
+// 被 spawnTask 视为「未完成」（不 ACK），之后经 XAUTOCLAIM 重试，超过 3 次按毒丸丢弃。
 #include "ffmpeg_cmd.hpp"
 
 #include <algorithm>
@@ -9,15 +16,19 @@
 namespace gs::vid {
 namespace {
 
+// 常量：kMaxVideoSide 宽高上限（防止超大分辨率耗尽内存）；kMaxFastRemuxSide 快速通道的最大边长；
+// kMinDurationMs 最短有效时长 100ms。
 constexpr int kMaxVideoSide = 8192;
 // 快速重封装上限放宽到 1080p（1920px），4K/超高码率素材仍走 720p 转码兼顾播放流畅度
 constexpr int kMaxFastRemuxSide = 1920;
 constexpr std::int64_t kMinDurationMs = 100;
 
+// normalizedThreads：把 ffmpeg 线程数夹在 1..16。
 int normalizedThreads(int threads) noexcept {
   return std::clamp(threads, 1, 16);
 }
 
+// formatSeconds：毫秒 → "秒.毫秒" 字符串（如 1500 → "1.500"），用于 -t 与 -ss 参数；负数按 0。
 std::string formatSeconds(std::int64_t ms) {
   const double sec = static_cast<double>(std::max<std::int64_t>(0, ms)) / 1000.0;
   char buf[32];
@@ -25,12 +36,16 @@ std::string formatSeconds(std::int64_t ms) {
   return std::string{buf};
 }
 
+// normalizeRotation：把任意角度归一到 [0, 360)，例如 -90 → 270。
 int normalizeRotation(int deg) noexcept {
   int r = deg % 360;
   if (r < 0) r += 360;
   return r;
 }
 
+// extractRotation：读取视频流的旋转角。手机竖拍视频的像素通常是横向存储，另用旋转信息告诉播放器转 90°。
+// 优先读 side_data_list 中的 Display Matrix rotation（新版 ffprobe），其次读旧式 tags.rotate；都没有返回 0。
+// parseDeg 接受数字或纯数字字符串，拒绝非有限值和绝对值过大的值。
 int extractRotation(const nlohmann::json& stream) {
   auto parseDeg = [](const nlohmann::json& rot) -> std::optional<int> {
     double v = 0.0;
@@ -59,6 +74,7 @@ int extractRotation(const nlohmann::json& stream) {
   return 0;
 }
 
+// isAttachedPic：判断流是否为「附带封面图」（如 MP3/MP4 内嵌专辑封面），这类流 codec_type 也是 video，但不是真正的视频。
 bool isAttachedPic(const nlohmann::json& stream) {
   if (!stream.contains("disposition") || !stream["disposition"].is_object()) return false;
   return stream["disposition"].value("attached_pic", 0) != 0;
@@ -74,6 +90,7 @@ bool isSafeFsPath(std::string_view p) noexcept {
   return true;
 }
 
+// 参数说明：-v error 只输出错误；-show_entries 指定要输出的字段（流的基本信息、封面标记、旋转、容器时长）；-of json 以 JSON 输出到 stdout。
 std::vector<std::string> buildFfprobeArgs(std::string_view inputPath) {
   if (!isSafeFsPath(inputPath)) return {};
   // 单次 ffprobe 探测所有视频/音频流信息、编码、像素格式、封面图标记与旋转矩阵，省去多次子进程开销
@@ -93,6 +110,13 @@ std::vector<std::string> buildFfprobeArgs(std::string_view inputPath) {
   };
 }
 
+// parseFfprobeJson：
+// ① 解析 JSON，要求顶层是对象且 streams 为非空数组；
+// ② 找第一条真正的视频流（跳过封面图）与第一条音频流；
+// ③ 校验原始宽高并按旋转角换算展示宽高；
+// ④ 视频流时长与容器时长取较大者；
+// ⑤ 时长未知时：原片探测放行（durationMs=0），成品探测拒绝；
+// ⑥ 时长已知时：先做浮点上界检查防溢出，再转毫秒并校验 [100ms, maxDurationMs]。
 std::optional<ProbeInfo> parseFfprobeJson(std::string_view jsonText,
                                           std::int64_t maxDurationMs,
                                           bool allowUnknownDuration) {
@@ -129,6 +153,7 @@ std::optional<ProbeInfo> parseFfprobeJson(std::string_view jsonText,
   const int displayW = swapped ? rawH : rawW;
   const int displayH = swapped ? rawW : rawH;
 
+  // parseDuration：读取对象的 duration 字段（ffprobe 输出为字符串，也兼容数字）；缺失或非法返回 -1。
   auto parseDuration = [](const nlohmann::json& obj) -> double {
     if (!obj.is_object() || !obj.contains("duration")) return -1.0;
     const auto& d = obj["duration"];
@@ -187,10 +212,14 @@ bool canFastRemuxVideo(const ProbeInfo& info) noexcept {
          info.width <= kMaxFastRemuxSide && info.height <= kMaxFastRemuxSide && info.durationMs >= kMinDurationMs;
 }
 
+// canFastRemuxAudio：无音轨或音轨已是 AAC 时可直接复制音频。
 bool canFastRemuxAudio(const ProbeInfo& info) noexcept {
   return info.audioStreamIndex < 0 || info.audioCodec == "aac";
 }
 
+// buildRemuxArgs：快速通道参数。视频轨 -c:v copy 不重新编码（只改封装、去 SEI），因此速度极快。
+// 常用参数：-y 覆盖输出；-nostdin 不读 stdin；-i 输入；-map 0:<idx> 只选指定流；-t 输出时长上限；
+// -movflags +faststart 把 moov 索引放到文件头，便于浏览器边下边播。
 std::vector<std::string> buildRemuxArgs(std::string_view inputPath,
                                         std::string_view outputPath,
                                         const ProbeInfo& info,
@@ -255,6 +284,9 @@ std::vector<std::string> buildRemuxArgs(std::string_view inputPath,
   return args;
 }
 
+// buildTranscodeArgs：完整转码参数。视频用 libx264 重新编码为 H.264 yuv420p，长边不超过 720（保持比例、尺寸为偶数），
+// 音频统一转 AAC 96kbps 双声道 44.1kHz。-err_detect ignore_err 让解码器尽量容忍轻微损坏的码流。
+// videoStreamIndex < 0 时用 "0:V:0"（第一条非封面视频流）；audioStreamIndex < 0 时用 "0:a:0?"（末尾 ? 表示没有音轨也不报错）。
 std::vector<std::string> buildTranscodeArgs(std::string_view inputPath,
                                             std::string_view outputPath,
                                             int threads,
@@ -338,6 +370,8 @@ std::vector<std::string> buildTranscodeArgs(std::string_view inputPath,
   return args;
 }
 
+// buildPosterArgs：-ss 放在 -i 之前表示输入端快速定位；-frames:v 1 只输出一帧；-q:v 4 为 JPEG 质量（数值越小质量越高）；
+// scale='min(720,iw)':-2 宽度不超过 720，高度按比例且为偶数。
 std::vector<std::string> buildPosterArgs(std::string_view inputPath,
                                          std::string_view outputPath,
                                          std::int64_t posterMs) {

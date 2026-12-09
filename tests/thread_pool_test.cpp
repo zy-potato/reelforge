@@ -1,3 +1,8 @@
+// 【测试导读】thread_pool_test：线程池（src/thread_pool.*）的行为测试。
+// 覆盖：多线程执行与 future 返回值、异常经 future 传播、有界队列背压（tryPost 拒绝 / post 阻塞与取消）、
+// 优雅停机排空、并发 shutdown 安全、取消的生产者「接力唤醒」其他生产者。
+// 怎么跑：本机 cmake -S server/video-worker -B build -DGS_BUILD_WORKER=OFF && cmake --build build && ctest --test-dir build -R thread_pool_test。
+// 构造技巧：用 1 线程 + 队列容量 1 的线程池，再用 binary_semaphore 把唯一工作线程卡住，就能精确制造「队列已满」状态。
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -127,6 +132,8 @@ int main() {
   }
 
   // 5. 并发 shutdown() 线程安全 + 阻塞生产者取消接力唤醒（防 notFullCv_ 丢失唤醒）
+  // p1、p2 都阻塞在 post 上；先取消 p1 再放出一个空位：若 notify_one 恰好唤醒的是 p1，p1 放弃入队时必须再 notify 一次，
+  // 否则 p2 会永远睡下去（「丢失唤醒」）。断言 p2 最终成功入队并执行。
   {
     gs::vid::ThreadPool pool{1, 1};
     std::binary_semaphore entered{0};

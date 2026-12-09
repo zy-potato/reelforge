@@ -1,7 +1,18 @@
 # 引力切片 V1.2-6 · C++20 异步视频安全转码 Worker（docs/data/v1.2-6-media-stickers.md）
+# 【构建导读】
+# 产物：
+# - gs_vid_core：静态库，纯逻辑核心（配置、SHA-256/SigV4、MP4 审计、ffmpeg 参数、子进程、IoReactor、线程池），不依赖 Redis/libcurl；
+# - gs-video-worker：最终可执行文件（main + S3 客户端 + worker 主循环），额外链接 redis++/hiredis/libcurl；
+# - 各单测可执行文件（ctest 运行）与 io_bench 基准（仅 Linux，不进 ctest）。
+# 常用开关：CMAKE_BUILD_TYPE（默认 RelWithDebInfo，Dockerfile 的 build 阶段用 Release、asan 阶段用 Debug）；
+# GS_SANITIZE=address|thread（ASan+UBSan 或 TSan，二者互斥）；GS_BUILD_TESTS / GS_BUILD_WORKER；
+# GS_DEPS_DIR（离线依赖包目录，Dockerfile 预下载后传入）。
+# 本机（macOS）典型用法：cmake -S . -B build -DGS_BUILD_WORKER=OFF && cmake --build build && ctest --test-dir build
+# （Linux 专属的 epoll/pidfd 测试只在容器内编译运行）。
 cmake_minimum_required(VERSION 3.24)
 project(gs_video_worker LANGUAGES CXX)
 
+# C++20 标准、禁用 GNU 扩展；导出 compile_commands.json 供 clangd 等工具使用；未指定构建类型时默认 RelWithDebInfo（优化 + 调试符号）。
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -10,6 +21,8 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
 endif()
 
+# Sanitizer 选择：address = AddressSanitizer（越界/释放后使用/泄漏）+ UndefinedBehaviorSanitizer（未定义行为），
+# -fno-sanitize-recover=undefined 让 UB 直接报错退出；thread = ThreadSanitizer（数据竞争）。其他值直接配置失败。
 set(GS_SANITIZE "" CACHE STRING "Sanitizer to enable: '', 'address' or 'thread'")
 option(GS_BUILD_TESTS "Build video worker unit tests (ctest)" ON)
 option(GS_BUILD_WORKER "Build gs-video-worker binary (requires hiredis/redis++/libcurl)" ON)
@@ -27,6 +40,9 @@ elseif(NOT GS_SANITIZE STREQUAL "")
   message(FATAL_ERROR "Unsupported GS_SANITIZE='${GS_SANITIZE}', only 'address' or 'thread' is supported")
 endif()
 
+# 第三方依赖：从 deps.lock 逐行读取「名称 文件名 SHA256 URL」，用 FetchContent 声明下载并校验哈希（供应链防篡改）；
+# 提供 GS_DEPS_DIR 且其中已有对应压缩包时改用本地文件（离线构建）。hiredis 用 OVERRIDE_FIND_PACKAGE，
+# 让 redis++ 内部的 find_package(hiredis) 直接使用这里拉取的源码版本。
 include(FetchContent)
 set(FETCHCONTENT_QUIET ON)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
@@ -53,6 +69,7 @@ foreach(line IN LISTS GS_DEP_LINES)
     ${dep_extra})
 endforeach()
 
+# nlohmann_json：只需头文件库，关闭其自带测试与安装。
 set(JSON_BuildTests OFF CACHE INTERNAL "")
 set(JSON_Install OFF CACHE INTERNAL "")
 FetchContent_MakeAvailable(nlohmann_json)
@@ -60,6 +77,7 @@ FetchContent_MakeAvailable(nlohmann_json)
 find_package(Threads REQUIRED)
 
 # ---------- 纯逻辑核心（零 Redis / libcurl 依赖，macOS 与容器内 ctest 均可直接链接） ----------
+# gs_vid_core：开启较严格的告警（-Wshadow 变量遮蔽、-Wconversion 隐式窄化转换）。
 add_library(gs_vid_core STATIC
   src/config.cpp
   src/sha256.cpp
@@ -73,6 +91,9 @@ target_include_directories(gs_vid_core PUBLIC src)
 target_link_libraries(gs_vid_core PUBLIC nlohmann_json::nlohmann_json Threads::Threads)
 target_compile_options(gs_vid_core PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
 
+# Worker 可执行文件：静态构建 hiredis 与 redis++（关闭 TLS、测试与示例）；
+# 把 hiredis 头文件拷到 <build>/gs_hiredis_include/hiredis/ 下，满足 redis++ 以 <hiredis/hiredis.h> 方式包含；
+# libcurl 使用系统包（Dockerfile 中安装 libcurl4-openssl-dev）。
 if(GS_BUILD_WORKER)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   set(DISABLE_TESTS ON CACHE BOOL "" FORCE)
@@ -103,6 +124,7 @@ if(GS_BUILD_WORKER)
   install(TARGETS gs-video-worker RUNTIME DESTINATION bin)
 endif()
 
+# 单测：每个 tests/<name>.cpp 编译成独立可执行文件并注册为 ctest 用例（测试使用简单的 main + 断言，不依赖测试框架）。
 if(GS_BUILD_TESTS)
   enable_testing()
   foreach(t config_test sigv4_test mp4_privacy_test ffmpeg_cmd_test process_test thread_pool_test coro_task_test lane_isolation_test)

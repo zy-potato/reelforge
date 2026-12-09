@@ -1,3 +1,8 @@
+// 【测试导读】mp4_privacy_test：MP4 隐私扫描与中和（src/mp4_privacy.cpp）。
+// 覆盖：干净文件放行；udta/©xyz/uuid 被检出且可中和、free 盒残留被清零；64 位长度溢出等畸形结构拒收；
+// cmov/gpso 无法中和必须拒收；非音视频轨（gpmd）拒收；文件流式版（含 128 KiB mdat）中和后复检通过。
+// 怎么跑：本机 cmake -S server/video-worker -B build -DGS_BUILD_WORKER=OFF && cmake --build build && ctest --test-dir build -R mp4_privacy_test。
+// 构造方式：用 makeAtom 手工拼出最小 ISO-BMFF 盒子树，不依赖真实视频文件。
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +22,7 @@
 
 namespace {
 
+// pushU32 / pushU64：按大端序追加整数（MP4 盒头格式）。
 void pushU32(std::vector<std::byte>& out, std::uint32_t v) {
   out.push_back(static_cast<std::byte>((v >> 24) & 0xff));
   out.push_back(static_cast<std::byte>((v >> 16) & 0xff));
@@ -29,6 +35,7 @@ void pushU64(std::vector<std::byte>& out, std::uint64_t v) {
   pushU32(out, static_cast<std::uint32_t>(v & 0xffffffffu));
 }
 
+// makeAtom：生成一个「4 字节 size + 4 字节类型 + 载荷」的盒子。
 std::vector<std::byte> makeAtom(std::uint8_t a, std::uint8_t b, std::uint8_t c, std::uint8_t d,
                                 const std::vector<std::byte>& payload) {
   std::vector<std::byte> box;
@@ -71,6 +78,8 @@ int main() {
   }
 
   // 2. udta/©xyz 与顶层 uuid 扩展盒拦截并可原地中和，且已有 free 盒残余非零字节被一并清零
+  // 预期命中 2 项：顶层 uuid 与 moov 下的 udta（udta 被判违禁后不再深入，所以 ©xyz 不单独计数）。
+  // 中和后 udta 变成 free（整个子树被清零），复检通过。
   {
     const auto ftyp = makeAtom('f', 't', 'y', 'p', {std::byte{'i'}, std::byte{'s'}, std::byte{'o'}, std::byte{'m'}});
     const auto dirtyFree = makeAtom('f', 'r', 'e', 'e', {std::byte{'G'}, std::byte{'P'}, std::byte{'S'}});

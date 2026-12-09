@@ -25,6 +25,7 @@
 
 #include "coro_task.hpp"
 #include "ffmpeg_cmd.hpp"
+#include "io_reactor.hpp"
 #include "log.hpp"
 #include "mp4_privacy.hpp"
 #include "process.hpp"
@@ -359,11 +360,26 @@ Task<S3TransferResult> uploadFileOnPool(ThreadPool& pool,
   co_return s3.uploadFromFile(key, filePath, contentType, stopToken);
 }
 
+// VW-1：子进程等待的唯一入口。reactor 非空时 co_await epoll 等待管道/pidfd，挂起期间释放线程池线程；
+// 为空（GS_VID_IO_MODE=blocking 或 Reactor 初始化失败）时在当前池线程同步 runProcess，行为与 VW-1 前完全一致。
+// 参数一律按值：惰性协程首次挂起后，调用方表达式里的临时量不再可靠（CP.53）。
+Task<ProcessResult> runChild(IoReactor* reactor,
+                             ThreadPool& pool,
+                             std::vector<std::string> argv,
+                             std::chrono::milliseconds timeout,
+                             std::stop_token stopToken) {
+  if (reactor != nullptr) {
+    co_return co_await runProcessAsync(*reactor, pool, std::move(argv), timeout, std::move(stopToken));
+  }
+  co_return runProcess(argv, timeout, std::move(stopToken));
+}
+
 // ---------------------------------------------------------------- 无栈协程视频处理流水线
 
 Task<bool> handleJobCoro(const WorkerConfig& cfg,
                          const S3Client& s3,
                          ThreadPool& pool,
+                         IoReactor* reactor,
                          std::counting_semaphore<kMaxTranscodeSlots>& transcodeSem,
                          RedisResultDispatcher& dispatcher,
                          std::string msgId,
@@ -437,7 +453,7 @@ Task<bool> handleJobCoro(const WorkerConfig& cfg,
 
   // 2. 单次 ffprobe 探测原片全部音视频轨、编码、像素格式、旋转与时长
   const auto probeArgs = buildFfprobeArgs(rawPath.string());
-  const auto probeRes = runProcess(probeArgs, 30s, stopToken);
+  const auto probeRes = co_await runChild(reactor, pool, probeArgs, 30s, stopToken);
   if (probeRes.cancelled) co_return false;
   if (probeRes.timedOut || probeRes.exitCode != 0) {
     failJob("invalid_input", "视频无法识别或已损坏，换一段试试");
@@ -459,10 +475,10 @@ Task<bool> handleJobCoro(const WorkerConfig& cfg,
   if (canFastRemuxVideo(*probeInfo)) {
     const auto remuxArgs = buildRemuxArgs(rawPath.string(), outPath.string(), *probeInfo, cfg.maxDurationMs);
     const int remuxTimeoutSec = std::min(cfg.timeoutSec, 300);
-    const auto remuxRes = runProcess(remuxArgs, std::chrono::seconds(remuxTimeoutSec), stopToken);
+    const auto remuxRes = co_await runChild(reactor, pool, remuxArgs, std::chrono::seconds(remuxTimeoutSec), stopToken);
     if (remuxRes.cancelled) co_return false;
     if (!remuxRes.timedOut && remuxRes.exitCode == 0) {
-      const auto remuxProbeRes = runProcess(buildFfprobeArgs(outPath.string()), 20s, stopToken);
+      const auto remuxProbeRes = co_await runChild(reactor, pool, buildFfprobeArgs(outPath.string()), 20s, stopToken);
       if (remuxProbeRes.cancelled) co_return false;
       const auto remuxInfo = (!remuxProbeRes.timedOut && remuxProbeRes.exitCode == 0)
                                  ? parseFfprobeJson(remuxProbeRes.output, cfg.maxDurationMs)
@@ -496,7 +512,8 @@ Task<bool> handleJobCoro(const WorkerConfig& cfg,
       const auto transcodeArgs = buildTranscodeArgs(rawPath.string(), outPath.string(), cfg.ffmpegThreads,
                                                     cfg.maxDurationMs, probeInfo->videoStreamIndex,
                                                     probeInfo->audioStreamIndex);
-      transRes = runProcess(transcodeArgs, std::chrono::seconds(cfg.timeoutSec), stopToken);
+      // 持有 transcodePermit 跨越挂起点：信号量（非互斥锁）允许在另一条池线程上归还
+      transRes = co_await runChild(reactor, pool, transcodeArgs, std::chrono::seconds(cfg.timeoutSec), stopToken);
     }
     if (transRes.cancelled) co_return false;
     if (transRes.timedOut || transRes.exitCode != 0) {
@@ -505,7 +522,7 @@ Task<bool> handleJobCoro(const WorkerConfig& cfg,
     }
 
     // 4. 探测成品 MP4 的真实输出宽高与时长（缩放后尺寸以成品为准）
-    const auto outProbeRes = runProcess(buildFfprobeArgs(outPath.string()), 20s, stopToken);
+    const auto outProbeRes = co_await runChild(reactor, pool, buildFfprobeArgs(outPath.string()), 20s, stopToken);
     if (outProbeRes.cancelled) co_return false;
     outInfo = (!outProbeRes.timedOut && outProbeRes.exitCode == 0)
                   ? parseFfprobeJson(outProbeRes.output, cfg.maxDurationMs)
@@ -536,10 +553,11 @@ Task<bool> handleJobCoro(const WorkerConfig& cfg,
   // 6. 从已清洗的成品 MP4 抽封面帧（指定时刻失败自动回退 0ms）
   const std::int64_t safePosterMs =
       std::clamp<std::int64_t>(posterMs, 0, std::max<std::int64_t>(0, outInfo->durationMs - 100));
-  auto posterRes = runProcess(buildPosterArgs(outPath.string(), posterPath.string(), safePosterMs), 20s, stopToken);
+  auto posterRes = co_await runChild(reactor, pool, buildPosterArgs(outPath.string(), posterPath.string(), safePosterMs),
+                                    20s, stopToken);
   if (posterRes.cancelled) co_return false;
   if ((posterRes.timedOut || posterRes.exitCode != 0) && safePosterMs > 0) {
-    posterRes = runProcess(buildPosterArgs(outPath.string(), posterPath.string(), 0), 20s, stopToken);
+    posterRes = co_await runChild(reactor, pool, buildPosterArgs(outPath.string(), posterPath.string(), 0), 20s, stopToken);
     if (posterRes.cancelled) co_return false;
   }
   if (posterRes.timedOut || posterRes.exitCode != 0) {
@@ -633,21 +651,41 @@ int VideoWorker::run(std::stop_token stopToken) {
   const long long claimIdleMs = std::max<long long>(
       180'000, (static_cast<long long>(cfg_.timeoutSec) * transcodeQueueFactor + 1500LL) * 1000LL);
 
-  // 核心并发基础设施（声明顺序严格对应析构逆序：最后声明的 pool 最先析构并 join 全部工作线程，
-  // 随后才依次销毁被协程/回调引用的 tracker、信号量与 dispatcher，正常退出与异常栈展开均零 UAF）：
+  // 核心并发基础设施（声明顺序严格对应析构逆序：reactorStopper 先停 Reactor，pool 再析构并 join 全部工作线程，
+  // 随后才依次销毁被协程/回调引用的 reactor、tracker、信号量与 dispatcher，正常退出与异常栈展开均零 UAF）：
   //   1. dispatcher（独立 Redis 写连接）
   //   2. inFlightSem（控制最多拉取 workerSlots 个在途任务，防未开始任务滞留 PEL 或撑爆 /tmp）
   //   3. transcodeSem（独立限制重度 libx264 软编并发数；默认 2 workers + 1 transcode 保障 1 慢 + 1 快无阻塞并发）
   //   4. tracker（精准记录在途 msgId 与优雅停机汇合）
-  //   5. pool（有界线程池，队列容量 = workerSlots * 16 确保内部 whenAll 子协程永不阻塞死锁）
+  //   5. reactor（VW-1 epoll IoReactor；声明在 pool 之前 ⇒ 析构在 pool 之后，
+  //      保证线程池排空时仍在跑的协程 co_await 它不会 UAF；它恢复协程时又会回调 tracker/信号量，故声明在它们之后）
+  //   6. pool（有界线程池，队列容量 = workerSlots * 16 确保内部 whenAll 子协程与 Reactor 投递永不阻塞死锁）
+  //   7. reactorStopper（声明在 pool 之后 ⇒ 异常栈展开时最先执行：先以 Cancelled 把挂起协程投回仍存活的 pool，
+  //      再由 pool 析构排空；若先析构 pool，Reactor 停机时手里的 ThreadPool* 就悬空了）
   RedisResultDispatcher dispatcher{cfg_};
   std::counting_semaphore<kMaxWorkerSlots> inFlightSem{workerSlots};
   std::counting_semaphore<kMaxTranscodeSlots> transcodeSem{transcodeSlots};
   ActiveJobTracker tracker;
+  std::optional<IoReactor> reactor;
+  if (cfg_.ioMode == IoMode::Reactor) {
+    try {
+      reactor.emplace();
+    } catch (const std::exception&) {
+      log::warn("io reactor init failed, fallback io_mode=blocking");
+    }
+  }
   ThreadPool pool{static_cast<std::size_t>(workerSlots), static_cast<std::size_t>(workerSlots) * 16};
+  struct ReactorStopper {
+    std::optional<IoReactor>& r;
+    ~ReactorStopper() {
+      if (r) r->stop();
+    }
+  } reactorStopper{reactor};
+  IoReactor* const reactorPtr = reactor ? &*reactor : nullptr;
 
-  log::info("video worker concurrency ready workers=" + std::to_string(workerSlots) +
-            " max_transcode=" + std::to_string(transcodeSlots));
+  log::info(std::string{"video worker concurrency ready io_mode="} +
+            std::string{ioModeName(reactorPtr ? IoMode::Reactor : IoMode::Blocking)} +
+            " workers=" + std::to_string(workerSlots) + " max_transcode=" + std::to_string(transcodeSlots));
 
   // 独立心跳线程（独占 Redis 连接）：每 10 秒刷新心跳键，零敏感日志
   std::jthread hbThread([this, &hbKey](std::stop_token st) {
@@ -789,8 +827,8 @@ int VideoWorker::run(std::stop_token stopToken) {
           Attrs movedAttrs = std::move(*attrsOpt);
 
           spawnTask(
-              handleJobCoro(cfg_, s3, pool, transcodeSem, dispatcher, std::move(coroMsgId), std::move(movedAttrs),
-                            stopToken),
+              handleJobCoro(cfg_, s3, pool, reactorPtr, transcodeSem, dispatcher, std::move(coroMsgId),
+                            std::move(movedAttrs), stopToken),
               [&tracker, capturedMsgId = std::move(callbackMsgId),
                permitHolder = std::move(permitHolder)](bool completed) {
                 tracker.markDone(capturedMsgId, completed);
@@ -822,8 +860,10 @@ int VideoWorker::run(std::stop_token stopToken) {
     }
   }
 
-  // 严格逆序优雅停机：等待全部在途协程收尾并销毁帧 -> 排空并汇合线程池 -> 冲刷 Redis 结果与 ACK -> 停止心跳
+  // 严格逆序优雅停机：等待全部在途协程收尾并销毁帧 -> 停 Reactor（此时已无挂起者；兜底以 Cancelled 唤醒并 join）
+  // -> 排空并汇合线程池 -> 冲刷 Redis 结果与 ACK -> 停止心跳
   tracker.waitAllDone();
+  if (reactor) reactor->stop();
   pool.shutdown();
   dispatcher.drainAndStop();
   hbThread.request_stop();

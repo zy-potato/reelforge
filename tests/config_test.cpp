@@ -40,5 +40,29 @@ int main() {
   CHECK(gs::vid::heartbeatKey(cfg) == "gs:vid:unit:worker:hb");
   CHECK(gs::vid::jobsStream(cfg) == "gs:vid:unit:jobs");
   CHECK(gs::vid::resultsStream(cfg) == "gs:vid:unit:results");
+
+  // VW-1：GS_VID_IO_MODE 默认值（未设置）、合法值、非法值与大小写敏感
+  using gs::vid::IoMode;
+  CHECK(cfg.ioMode == gs::vid::kDefaultIoMode);
+#ifdef __linux__
+  CHECK(gs::vid::kDefaultIoMode == IoMode::Reactor);
+  CHECK(gs::vid::parseIoMode("reactor") == IoMode::Reactor);
+#else
+  CHECK(gs::vid::kDefaultIoMode == IoMode::Blocking);
+  CHECK(gs::vid::parseIoMode("reactor") == IoMode::Blocking);  // 非 Linux 强制 blocking
+#endif
+  CHECK(gs::vid::parseIoMode("blocking") == IoMode::Blocking);
+  CHECK(gs::vid::parseIoMode(nullptr) == gs::vid::kDefaultIoMode);
+  CHECK(gs::vid::parseIoMode("") == gs::vid::kDefaultIoMode);
+  CHECK(gs::vid::parseIoMode("epoll") == gs::vid::kDefaultIoMode);
+  CHECK(gs::vid::parseIoMode("BLOCKING") == gs::vid::kDefaultIoMode);
+  CHECK(gs::vid::ioModeName(IoMode::Reactor) == "reactor");
+  CHECK(gs::vid::ioModeName(IoMode::Blocking) == "blocking");
+
+  ::setenv("GS_VID_IO_MODE", "blocking", 1);
+  CHECK(gs::vid::loadConfigFromEnv().ioMode == IoMode::Blocking);
+  ::setenv("GS_VID_IO_MODE", "nonsense", 1);
+  CHECK(gs::vid::loadConfigFromEnv().ioMode == gs::vid::kDefaultIoMode);
+  ::unsetenv("GS_VID_IO_MODE");
   return 0;
 }

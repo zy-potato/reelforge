@@ -10,7 +10,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
 endif()
 
-set(GS_SANITIZE "" CACHE STRING "Sanitizer to enable: '' or 'address'")
+set(GS_SANITIZE "" CACHE STRING "Sanitizer to enable: '', 'address' or 'thread'")
 option(GS_BUILD_TESTS "Build video worker unit tests (ctest)" ON)
 option(GS_BUILD_WORKER "Build gs-video-worker binary (requires hiredis/redis++/libcurl)" ON)
 
@@ -18,8 +18,13 @@ if(GS_SANITIZE STREQUAL "address")
   message(STATUS "gs-video-worker: AddressSanitizer + UndefinedBehaviorSanitizer enabled")
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined -g)
   add_link_options(-fsanitize=address,undefined)
+elseif(GS_SANITIZE STREQUAL "thread")
+  # VW-1：可选 ThreadSanitizer（与 ASan 互斥），用于核对 Reactor/线程池/stop_callback 的跨线程竞态
+  message(STATUS "gs-video-worker: ThreadSanitizer enabled")
+  add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -g)
+  add_link_options(-fsanitize=thread)
 elseif(NOT GS_SANITIZE STREQUAL "")
-  message(FATAL_ERROR "Unsupported GS_SANITIZE='${GS_SANITIZE}', only 'address' is supported")
+  message(FATAL_ERROR "Unsupported GS_SANITIZE='${GS_SANITIZE}', only 'address' or 'thread' is supported")
 endif()
 
 include(FetchContent)
@@ -62,6 +67,7 @@ add_library(gs_vid_core STATIC
   src/mp4_privacy.cpp
   src/ffmpeg_cmd.cpp
   src/process.cpp
+  src/io_reactor.cpp
   src/thread_pool.cpp)
 target_include_directories(gs_vid_core PUBLIC src)
 target_link_libraries(gs_vid_core PUBLIC nlohmann_json::nlohmann_json Threads::Threads)
@@ -105,4 +111,16 @@ if(GS_BUILD_TESTS)
     target_compile_options(${t} PRIVATE -Wall -Wextra)
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
+  # VW-1：epoll / pidfd 只在 Linux 上存在，相关测试与基准仅在 Linux（容器 build/asan 目标）编译运行
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(t io_reactor_test process_async_test)
+      add_executable(${t} tests/${t}.cpp)
+      target_link_libraries(${t} PRIVATE gs_vid_core)
+      target_compile_options(${t} PRIVATE -Wall -Wextra)
+      add_test(NAME ${t} COMMAND ${t})
+    endforeach()
+    # 基准（不进 ctest）：io_bench <reactor|blocking> <threads> <jobs> [seconds]
+    add_executable(io_bench tests/io_bench.cpp)
+    target_link_libraries(io_bench PRIVATE gs_vid_core)
+  endif()
 endif()

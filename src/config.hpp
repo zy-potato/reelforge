@@ -2,8 +2,23 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace gs::vid {
+
+// VW-1：子进程等待模式。reactor = co_await epoll IoReactor（挂起释放线程池线程）；
+// blocking = 线程池线程内同步 runProcess（poll 轮询）。线上回滚只需 GS_VID_IO_MODE=blocking 重启，无需重编镜像。
+enum class IoMode : std::uint8_t { Reactor, Blocking };
+
+#ifdef __linux__
+inline constexpr IoMode kDefaultIoMode = IoMode::Reactor;
+#else
+inline constexpr IoMode kDefaultIoMode = IoMode::Blocking;  // 非 Linux 无 epoll，强制 blocking
+#endif
+
+[[nodiscard]] constexpr std::string_view ioModeName(IoMode m) noexcept {
+  return m == IoMode::Reactor ? "reactor" : "blocking";
+}
 
 struct WorkerConfig {
   std::string redisUrl = "redis://redis:6379/0";
@@ -31,7 +46,12 @@ struct WorkerConfig {
   std::int64_t maxDurationMs = 3'601'000;
   // 60 分钟非 H.264 视频可能需较长转码时间，默认 30 分钟超时（可通过 GS_VID_TIMEOUT_SEC 调整）
   int timeoutSec = 1800;
+  // GS_VID_IO_MODE=reactor|blocking：Linux 默认 reactor，非 Linux 强制 blocking；非法值回退默认
+  IoMode ioMode = kDefaultIoMode;
 };
+
+// 解析 GS_VID_IO_MODE 原始值（nullptr / 空串 / 非法值 → kDefaultIoMode；非 Linux 一律 Blocking）
+[[nodiscard]] IoMode parseIoMode(const char* raw) noexcept;
 
 [[nodiscard]] WorkerConfig loadConfigFromEnv();
 [[nodiscard]] std::string heartbeatKey(const WorkerConfig& cfg);

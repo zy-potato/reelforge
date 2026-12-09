@@ -40,6 +40,14 @@ bool envBool(const char* name, bool fallback) {
 
 }  // namespace
 
+IoMode parseIoMode(const char* raw) noexcept {
+  if (!raw || raw[0] == '\0') return kDefaultIoMode;
+  const std::string_view v{raw};
+  if (v == "blocking") return IoMode::Blocking;
+  if (v == "reactor") return kDefaultIoMode == IoMode::Reactor ? IoMode::Reactor : IoMode::Blocking;
+  return kDefaultIoMode;
+}
+
 WorkerConfig loadConfigFromEnv() {
   WorkerConfig cfg;
   cfg.redisUrl = envStr("GS_VID_REDIS_URL", cfg.redisUrl);
@@ -66,6 +74,7 @@ WorkerConfig loadConfigFromEnv() {
   cfg.maxBytes = envI64("GS_VID_MAX_BYTES", 1024LL * 1024 * 1024, 1024, 2000LL * 1024 * 1024);
   cfg.maxDurationMs = envI64("GS_VID_MAX_DURATION_MS", 3'601'000, 1000, 7'201'000);
   cfg.timeoutSec = static_cast<int>(envI64("GS_VID_TIMEOUT_SEC", 1800, 10, 7200));
+  cfg.ioMode = parseIoMode(std::getenv("GS_VID_IO_MODE"));
   return cfg;
 }
 

@@ -97,3 +97,7 @@ docker build -t reelforge .
 - 补充同一段 1080p 视频「快速重封装 vs 完整转码」的耗时与峰值 RSS 数据。
 
 姊妹项目：[orbit-gateway](https://github.com/zy-potato/orbit-gateway)（C++20 WebSocket 推送网关）。
+
+## License
+
+[MIT](LICENSE)
